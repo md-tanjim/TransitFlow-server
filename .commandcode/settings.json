@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(npm:*)",
+      "Shell(npx tsc --version)",
+      "Shell(node --version)",
+      "Shell(:PORT=5055:*)",
+      "Shell(node dist/server.js)",
+      "powershell",
+      "Shell(curl -s -i http://localhost:5099/api/health)",
+      "Shell(dir:*)",
+      "Shell(netstat:*)",
+      "Shell(findstr:*)",
+      "Shell(node -p \"require('./node_modules/express/package.json').version\")",
+      "Shell(node -p \"require('./node_modules/better-auth/package.json').version\" 2>nul || echo NOT_INSTALLED)",
+      "Shell(node -p \"require('./node_modules/better-auth/package.json').exports['./node']\")",
+      "Shell(node -p \"require.resolve('@better-auth/core')\" 2>nul || echo NO)",
+      "Shell(curl -s -m 10 -w \"\\nSTATUS:%{http_code}\\n\" http://localhost:5000/api/auth/ok)",
+      "Shell(curl -s -m 10 -w \"\\nSTATUS:%{http_code}\\n\" http://localhost:5000/api/health)",
+      "Shell(curl -s -m 10 -i -X OPTIONS http://localhost:5000/api/auth/ok -H \"Origin: http://localhost:3000\" -H \"Access-Control-Request-Method: GET\" -H \"Access-Control-Request-Headers: content-type\")",
+      "Shell(node scratch-dbcheck.mjs)",
+      "Shell(node scratch-counts.mjs)",
+      "Shell(del:*)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
