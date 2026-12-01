@@ -47,8 +47,6 @@ export function createAuth() {
     database: mongodbAdapter(database, { client }),
     emailAndPassword: {
       enabled: true,
-      // No email delivery or email verification is configured in this phase.
-      // Account creation does NOT send a verification email.
       minPasswordLength: 8,
       maxPasswordLength: 128,
       autoSignIn: true,

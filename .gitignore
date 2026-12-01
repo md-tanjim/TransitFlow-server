@@ -17,3 +17,5 @@ npm-debug.log*
 # Editor / OS
 .DS_Store
 Thumbs.db
+
+.commandcode
