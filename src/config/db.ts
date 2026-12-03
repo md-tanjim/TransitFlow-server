@@ -1,5 +1,7 @@
 import { MongoClient, type Db } from "mongodb";
 
+import { getEnv } from "./env.js";
+
 let client: MongoClient | null = null;
 let database: Db | null = null;
 
@@ -8,16 +10,7 @@ export async function connectToDatabase(): Promise<Db> {
     return database;
   }
 
-  const uri = process.env.MONGODB_URI;
-  const dbName = process.env.DB_NAME;
-
-  if (!uri) {
-    throw new Error("MONGODB_URI is not defined in the environment variables.");
-  }
-
-  if (!dbName) {
-    throw new Error("DB_NAME is not defined in the environment variables.");
-  }
+  const { MONGODB_URI: uri, DB_NAME: dbName } = getEnv();
 
   const newClient = new MongoClient(uri);
 

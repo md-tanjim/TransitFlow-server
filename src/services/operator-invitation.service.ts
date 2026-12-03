@@ -1,0 +1,527 @@
+import { MongoServerError, ObjectId } from "mongodb";
+import type { Document, Filter } from "mongodb";
+
+import { getDatabase } from "../config/db.js";
+import {
+  OPERATORS_COLLECTION,
+  type OperatorDocument,
+} from "../types/operator.js";
+import {
+  OPERATOR_INVITATION_ROLES,
+  OPERATOR_INVITATIONS_COLLECTION,
+  type OperatorInvitationDocument,
+  type OperatorInvitationRole,
+  type OperatorInvitationStatus,
+  type SerializedOperatorInvitation,
+} from "../types/operator-invitation.js";
+import {
+  calculateInvitationExpiry,
+  getEffectiveInvitationStatus,
+} from "../utils/invitation.js";
+import { betterAuthUserFilter, isObjectIdString } from "../utils/identifiers.js";
+import { generateInvitationToken, hashInvitationToken } from "../utils/token.js";
+import type {
+  CreateOperatorInvitationInput,
+  ListOperatorInvitationsQuery,
+} from "../validations/operator-invitation.validation.js";
+
+const BETTER_AUTH_USER_COLLECTION = "user";
+
+// ---------------------------------------------------------------------------
+// Domain errors (HTTP mapping is the controller's responsibility)
+// ---------------------------------------------------------------------------
+
+export class InvalidOperatorIdError extends Error {
+  constructor(message = "Invalid operator id") {
+    super(message);
+    this.name = "InvalidOperatorIdError";
+  }
+}
+
+export class OperatorNotFoundError extends Error {
+  constructor(message = "Operator not found") {
+    super(message);
+    this.name = "OperatorNotFoundError";
+  }
+}
+
+export class OperatorNotApprovedError extends Error {
+  constructor(message = "Operator is not approved") {
+    super(message);
+    this.name = "OperatorNotApprovedError";
+  }
+}
+
+export class OwnerOperatorMismatchError extends Error {
+  constructor(message = "You do not have access to this operator") {
+    super(message);
+    this.name = "OwnerOperatorMismatchError";
+  }
+}
+
+export class InvalidInvitationRoleError extends Error {
+  constructor(message = "Invalid invitation role") {
+    super(message);
+    this.name = "InvalidInvitationRoleError";
+  }
+}
+
+export class InviteOwnEmailError extends Error {
+  constructor(message = "You cannot invite your own email address") {
+    super(message);
+    this.name = "InviteOwnEmailError";
+  }
+}
+
+export class UserAlreadyAssignedToOperatorError extends Error {
+  constructor(message = "This user already belongs to an operator") {
+    super(message);
+    this.name = "UserAlreadyAssignedToOperatorError";
+  }
+}
+
+export class UserRoleIncompatibleError extends Error {
+  constructor(message = "This user's role cannot be changed through an invitation") {
+    super(message);
+    this.name = "UserRoleIncompatibleError";
+  }
+}
+
+export class DuplicatePendingInvitationError extends Error {
+  constructor(message = "A pending invitation already exists for this email") {
+    super(message);
+    this.name = "DuplicatePendingInvitationError";
+  }
+}
+
+export class InvitationNotFoundError extends Error {
+  constructor(message = "Invitation not found") {
+    super(message);
+    this.name = "InvitationNotFoundError";
+  }
+}
+
+export class InvitationNotPendingError extends Error {
+  constructor(message = "Invitation is no longer pending") {
+    super(message);
+    this.name = "InvitationNotPendingError";
+  }
+}
+
+export class InvitationExpiredError extends Error {
+  constructor(message = "Invitation has expired") {
+    super(message);
+    this.name = "InvitationExpiredError";
+  }
+}
+
+export class InvalidInvitationTokenError extends Error {
+  constructor(message = "Invitation not found") {
+    super(message);
+    this.name = "InvalidInvitationTokenError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export interface CreatedOperatorInvitation {
+  invitation: SerializedOperatorInvitation;
+  /** Raw token, returned exactly once at creation. Never stored or logged. */
+  token: string;
+}
+
+export interface OperatorInvitationPagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface ListOperatorInvitationsResult {
+  items: SerializedOperatorInvitation[];
+  pagination: OperatorInvitationPagination;
+}
+
+export interface PublicInvitationMetadata {
+  email: string;
+  role: OperatorInvitationRole;
+  status: OperatorInvitationStatus;
+  expiresAt: string;
+  companyName: string;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function parseOperatorIdOrThrow(operatorId: string): ObjectId {
+  if (!isObjectIdString(operatorId)) {
+    throw new InvalidOperatorIdError();
+  }
+  return new ObjectId(operatorId);
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function serializeInvitation(
+  doc: OperatorInvitationDocument,
+  status: OperatorInvitationStatus = doc.status,
+): SerializedOperatorInvitation {
+  const serialized: SerializedOperatorInvitation = {
+    id: doc._id.toHexString(),
+    operatorId: doc.operatorId.toHexString(),
+    email: doc.email,
+    role: doc.role,
+    status,
+    invitedBy: doc.invitedBy,
+    expiresAt: doc.expiresAt.toISOString(),
+    createdAt: doc.createdAt.toISOString(),
+    updatedAt: doc.updatedAt.toISOString(),
+  };
+
+  if (doc.acceptedAt !== undefined) serialized.acceptedAt = doc.acceptedAt.toISOString();
+  if (doc.acceptedBy !== undefined) serialized.acceptedBy = doc.acceptedBy;
+  if (doc.revokedAt !== undefined) serialized.revokedAt = doc.revokedAt.toISOString();
+  if (doc.revokedBy !== undefined) serialized.revokedBy = doc.revokedBy;
+  if (doc.revokeReason !== undefined) serialized.revokeReason = doc.revokeReason;
+
+  return serialized;
+}
+
+/**
+ * Persists EXPIRED on pending invitations past their expiry for a filter.
+ * This frees the pending-uniqueness slot so a re-invitation is possible.
+ */
+async function expireStalePendingInvitations(
+  filter: Filter<OperatorInvitationDocument>,
+  now: Date,
+): Promise<number> {
+  const invitations = getDatabase().collection<OperatorInvitationDocument>(
+    OPERATOR_INVITATIONS_COLLECTION,
+  );
+
+  const result = await invitations.updateMany(
+    { ...filter, status: "PENDING", expiresAt: { $lte: now } },
+    { $set: { status: "EXPIRED", updatedAt: now } },
+  );
+  return result.modifiedCount;
+}
+
+async function loadOperator(operatorId: ObjectId): Promise<OperatorDocument> {
+  const operator = await getDatabase()
+    .collection<OperatorDocument>(OPERATORS_COLLECTION)
+    .findOne({ _id: operatorId });
+
+  if (!operator) {
+    throw new OperatorNotFoundError();
+  }
+  return operator;
+}
+
+/** Asserts the operator is APPROVED and owned by the authenticated owner. */
+function assertOwnerOperator(operator: OperatorDocument, ownerUserId: string): void {
+  if (operator.ownerUserId !== ownerUserId) {
+    throw new OwnerOperatorMismatchError();
+  }
+  if (operator.status !== "APPROVED") {
+    throw new OperatorNotApprovedError();
+  }
+}
+
+function isDuplicatePendingInvitationError(error: MongoServerError): boolean {
+  const keyPattern = (error as { keyPattern?: Record<string, unknown> }).keyPattern;
+  if (keyPattern && "operatorId" in keyPattern && "email" in keyPattern) {
+    return true;
+  }
+  const message = error.message ?? "";
+  return message.includes("uniq_pending_invitation_operator_email");
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+/**
+ * Creates a PENDING invitation for the owner's operator.
+ *
+ * The operator is resolved by id but ownership is re-verified server-side.
+ * Only the SHA-256 token hash is stored — the raw token is returned once.
+ */
+export async function createOperatorInvitation(
+  ownerUserId: string,
+  operatorId: string,
+  input: CreateOperatorInvitationInput,
+): Promise<CreatedOperatorInvitation> {
+  const parsedOperatorId = parseOperatorIdOrThrow(operatorId);
+  const operator = await loadOperator(parsedOperatorId);
+  assertOwnerOperator(operator, ownerUserId);
+
+  const database = getDatabase();
+  const invitations = database.collection<OperatorInvitationDocument>(
+    OPERATOR_INVITATIONS_COLLECTION,
+  );
+  const users = database.collection<Document>(BETTER_AUTH_USER_COLLECTION);
+
+  const email = input.email.trim().toLowerCase();
+
+  // Service-level defense in depth on top of the Zod enum.
+  if (!OPERATOR_INVITATION_ROLES.includes(input.role)) {
+    throw new InvalidInvitationRoleError();
+  }
+
+  const owner = await users.findOne(betterAuthUserFilter(ownerUserId));
+  const ownerEmail =
+    typeof owner?.email === "string" ? owner.email.trim().toLowerCase() : null;
+  if (ownerEmail !== null && ownerEmail === email) {
+    throw new InviteOwnEmailError();
+  }
+
+  // Case-insensitive lookup: Better Auth may not normalize stored emails.
+  const existingUser = await users.findOne({
+    email: { $regex: `^${escapeRegex(email)}$`, $options: "i" },
+  });
+  if (existingUser) {
+    if (existingUser.operatorId !== undefined && existingUser.operatorId !== null) {
+      throw new UserAlreadyAssignedToOperatorError();
+    }
+    if (existingUser.role !== "PASSENGER") {
+      throw new UserRoleIncompatibleError();
+    }
+  }
+
+  const now = new Date();
+
+  // Free the pending-uniqueness slot: the unique partial index only excludes
+  // non-PENDING documents, so an expired-but-still-PENDING row would otherwise
+  // block a re-invitation forever.
+  await expireStalePendingInvitations({ operatorId: parsedOperatorId, email }, now);
+
+  const token = generateInvitationToken();
+  const document: OperatorInvitationDocument = {
+    _id: new ObjectId(),
+    operatorId: parsedOperatorId,
+    email,
+    role: input.role,
+    tokenHash: hashInvitationToken(token),
+    status: "PENDING",
+    invitedBy: ownerUserId,
+    expiresAt: calculateInvitationExpiry(now),
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  try {
+    await invitations.insertOne(document);
+  } catch (error) {
+    if (error instanceof MongoServerError && error.code === 11000) {
+      // Only the pending operator+email index maps to a duplicate invitation;
+      // any other 11000 is unexpected and rethrown.
+      if (isDuplicatePendingInvitationError(error)) {
+        throw new DuplicatePendingInvitationError();
+      }
+    }
+    throw error;
+  }
+
+  return { invitation: serializeInvitation(document), token };
+}
+
+/** Paginated, newest-first listing scoped to the owner's operator. */
+export async function listOperatorInvitations(
+  ownerUserId: string,
+  operatorId: string,
+  params: ListOperatorInvitationsQuery,
+): Promise<ListOperatorInvitationsResult> {
+  const parsedOperatorId = parseOperatorIdOrThrow(operatorId);
+  const operator = await loadOperator(parsedOperatorId);
+  assertOwnerOperator(operator, ownerUserId);
+
+  const invitations = getDatabase().collection<OperatorInvitationDocument>(
+    OPERATOR_INVITATIONS_COLLECTION,
+  );
+
+  const now = new Date();
+  await expireStalePendingInvitations({ operatorId: parsedOperatorId }, now);
+
+  const filter: Filter<OperatorInvitationDocument> = {
+    operatorId: parsedOperatorId,
+    ...(params.status ? { status: params.status } : {}),
+  };
+
+  const [documents, total] = await Promise.all([
+    invitations
+      .find(filter)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((params.page - 1) * params.limit)
+      .limit(params.limit)
+      .toArray(),
+    invitations.countDocuments(filter),
+  ]);
+
+  return {
+    items: documents.map((doc) => serializeInvitation(doc)),
+    pagination: {
+      page: params.page,
+      limit: params.limit,
+      total,
+      totalPages: Math.ceil(total / params.limit),
+    },
+  };
+}
+
+/** Returns one invitation scoped to the owner's operator, or throws 404. */
+export async function getOperatorInvitationById(
+  ownerUserId: string,
+  operatorId: string,
+  invitationId: string,
+): Promise<SerializedOperatorInvitation> {
+  const parsedOperatorId = parseOperatorIdOrThrow(operatorId);
+  const operator = await loadOperator(parsedOperatorId);
+  assertOwnerOperator(operator, ownerUserId);
+
+  if (!isObjectIdString(invitationId)) {
+    throw new InvitationNotFoundError();
+  }
+
+  const invitations = getDatabase().collection<OperatorInvitationDocument>(
+    OPERATOR_INVITATIONS_COLLECTION,
+  );
+
+  const now = new Date();
+  await expireStalePendingInvitations({ operatorId: parsedOperatorId }, now);
+
+  const doc = await invitations.findOne({
+    _id: new ObjectId(invitationId),
+    operatorId: parsedOperatorId,
+  });
+
+  if (!doc) {
+    throw new InvitationNotFoundError();
+  }
+
+  return serializeInvitation(doc, getEffectiveInvitationStatus(doc, now));
+}
+
+/**
+ * Revokes a PENDING invitation belonging to the owner's operator.
+ * Distinguishes a missing invitation from a non-pending/expired one.
+ */
+export async function revokeOperatorInvitation(
+  ownerUserId: string,
+  operatorId: string,
+  invitationId: string,
+): Promise<SerializedOperatorInvitation> {
+  const parsedOperatorId = parseOperatorIdOrThrow(operatorId);
+  const operator = await loadOperator(parsedOperatorId);
+  assertOwnerOperator(operator, ownerUserId);
+
+  if (!isObjectIdString(invitationId)) {
+    throw new InvitationNotFoundError();
+  }
+
+  const invitations = getDatabase().collection<OperatorInvitationDocument>(
+    OPERATOR_INVITATIONS_COLLECTION,
+  );
+  const parsedInvitationId = new ObjectId(invitationId);
+  const now = new Date();
+
+  const existing = await invitations.findOne({
+    _id: parsedInvitationId,
+    operatorId: parsedOperatorId,
+  });
+  if (!existing) {
+    throw new InvitationNotFoundError();
+  }
+  if (existing.status === "EXPIRED") {
+    throw new InvitationExpiredError();
+  }
+  if (existing.status !== "PENDING") {
+    throw new InvitationNotPendingError();
+  }
+  if (existing.expiresAt.getTime() <= now.getTime()) {
+    await invitations.updateOne(
+      { _id: parsedInvitationId, operatorId: parsedOperatorId, status: "PENDING" },
+      { $set: { status: "EXPIRED", updatedAt: now } },
+    );
+    throw new InvitationExpiredError();
+  }
+
+  const revoked = await invitations.findOneAndUpdate(
+    {
+      _id: parsedInvitationId,
+      operatorId: parsedOperatorId,
+      status: "PENDING",
+      expiresAt: { $gt: now },
+    },
+    {
+      $set: {
+        status: "REVOKED",
+        revokedAt: now,
+        revokedBy: ownerUserId,
+        updatedAt: now,
+      },
+    },
+    { returnDocument: "after" },
+  );
+
+  if (!revoked) {
+    // Lost a race with acceptance/revocation, or it expired in between.
+    const current = await invitations.findOne({
+      _id: parsedInvitationId,
+      operatorId: parsedOperatorId,
+    });
+    if (!current) throw new InvitationNotFoundError();
+    if (current.status === "EXPIRED") throw new InvitationExpiredError();
+    throw new InvitationNotPendingError();
+  }
+
+  return serializeInvitation(revoked);
+}
+
+/**
+ * Public metadata lookup by raw token. Returns safe fields only — never the
+ * raw token or its hash. Expired pending invitations are persisted as EXPIRED.
+ */
+export async function getInvitationByToken(
+  token: string,
+): Promise<PublicInvitationMetadata> {
+  const invitations = getDatabase().collection<OperatorInvitationDocument>(
+    OPERATOR_INVITATIONS_COLLECTION,
+  );
+
+  const now = new Date();
+  const doc = await invitations.findOne({ tokenHash: hashInvitationToken(token) });
+  if (!doc) {
+    throw new InvalidInvitationTokenError();
+  }
+
+  let status = doc.status;
+  if (doc.status === "PENDING" && doc.expiresAt.getTime() <= now.getTime()) {
+    const updated = await invitations.updateOne(
+      { _id: doc._id, status: "PENDING", expiresAt: { $lte: now } },
+      { $set: { status: "EXPIRED", updatedAt: now } },
+    );
+    if (updated.modifiedCount === 1) {
+      status = "EXPIRED";
+    } else {
+      const refreshed = await invitations.findOne({ _id: doc._id });
+      status = refreshed ? getEffectiveInvitationStatus(refreshed, now) : "EXPIRED";
+    }
+  }
+
+  const operator = await getDatabase()
+    .collection<OperatorDocument>(OPERATORS_COLLECTION)
+    .findOne({ _id: doc.operatorId });
+
+  return {
+    email: doc.email,
+    role: doc.role,
+    status,
+    expiresAt: doc.expiresAt.toISOString(),
+    companyName: operator?.companyName ?? "",
+  };
+}

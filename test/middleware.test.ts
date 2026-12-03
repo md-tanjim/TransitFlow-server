@@ -15,6 +15,11 @@ import type { Auth, UserRole } from "../src/config/auth.js";
 import type { AuthSession } from "../src/types/express.js";
 import { requireAuth } from "../src/middlewares/auth.middleware.js";
 import { allowRoles } from "../src/middlewares/role.middleware.js";
+import { validateQuery, validateParams } from "../src/middlewares/validate.middleware.js";
+import {
+  listOperatorApplicationsQuerySchema,
+  operatorIdParamsSchema,
+} from "../src/validations/admin.operator.validation.js";
 
 type Status = 200 | 401 | 403 | 500;
 
@@ -210,4 +215,75 @@ test("spoofed role in body/headers is ignored -> 403", () => {
 
   assert.equal(nextCalled, false);
   assert.equal(state.status, 403);
+});
+
+// ---------------------------------------------------------------------------
+// Query validation middleware
+// ---------------------------------------------------------------------------
+
+test("validateQuery attaches parsed data without touching req.query", () => {
+  const { res, state } = mockResponse();
+  let nextCalled = false;
+  const next: NextFunction = () => {
+    nextCalled = true;
+  };
+  const query = Object.freeze({ page: "2", limit: "5" });
+  const req = request({ query });
+
+  validateQuery(listOperatorApplicationsQuerySchema)(req, res, next);
+
+  const validated = req.validatedQuery as { page: number; limit: number; status?: string };
+  assert.equal(nextCalled, true);
+  assert.equal(state.status, undefined);
+  assert.equal(validated.page, 2);
+  assert.equal(validated.limit, 5);
+  assert.equal(validated.status, undefined);
+  assert.equal(req.query, query);
+});
+
+test("validateQuery returns 400 and stops on invalid query", () => {
+  const { res, state } = mockResponse();
+  let nextCalled = false;
+  const next: NextFunction = () => {
+    nextCalled = true;
+  };
+  const req = request({ query: { page: "0" } });
+
+  validateQuery(listOperatorApplicationsQuerySchema)(req, res, next);
+
+  assert.equal(nextCalled, false);
+  assert.equal(state.status, 400);
+  assert.equal(req.validatedQuery, undefined);
+});
+
+test("validateParams attaches parsed params without touching req.params", () => {
+  const { res, state } = mockResponse();
+  let nextCalled = false;
+  const next: NextFunction = () => {
+    nextCalled = true;
+  };
+  const params = Object.freeze({ id: "507f1f77bcf86cd799439011" });
+  const req = request({ params });
+
+  validateParams(operatorIdParamsSchema)(req, res, next);
+
+  assert.equal(nextCalled, true);
+  assert.equal(state.status, undefined);
+  assert.deepEqual(req.validatedParams, { id: "507f1f77bcf86cd799439011" });
+  assert.equal(req.params, params);
+});
+
+test("validateParams returns 400 and stops on invalid params", () => {
+  const { res, state } = mockResponse();
+  let nextCalled = false;
+  const next: NextFunction = () => {
+    nextCalled = true;
+  };
+  const req = request({ params: { id: "not-an-object-id" } });
+
+  validateParams(operatorIdParamsSchema)(req, res, next);
+
+  assert.equal(nextCalled, false);
+  assert.equal(state.status, 400);
+  assert.equal(req.validatedParams, undefined);
 });

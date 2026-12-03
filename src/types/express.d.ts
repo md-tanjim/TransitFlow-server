@@ -15,6 +15,19 @@ declare global {
        * Optional because public routes never attach it.
        */
       auth?: AuthSession;
+
+      /**
+       * Populated by `validateQuery` with the parsed query string.
+       * Express 5 exposes `req.query` as a read-only getter, so validated data
+       * is stored here instead of mutating `req.query`.
+       */
+      validatedQuery?: unknown;
+
+      /**
+       * Populated by `validateParams` with the parsed route parameters.
+       * Stored separately so Express's request params are never mutated.
+       */
+      validatedParams?: unknown;
     }
   }
 }

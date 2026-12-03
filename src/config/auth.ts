@@ -2,6 +2,7 @@ import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { betterAuth } from "better-auth";
 
 import { getClient, getDatabase } from "./db.js";
+import { getEnv } from "./env.js";
 
 const USER_ROLES = [
   "PASSENGER",
@@ -26,24 +27,13 @@ export const DEFAULT_USER_ROLE: UserRole = "PASSENGER";
 export function createAuth() {
   const database = getDatabase();
   const client = getClient();
-
-  const secret = process.env.BETTER_AUTH_SECRET;
-  const baseURL = process.env.BETTER_AUTH_URL;
-  const trustedOrigins = process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : [];
-
-  if (!secret) {
-    throw new Error("BETTER_AUTH_SECRET is not defined in the environment variables.");
-  }
-
-  if (!baseURL) {
-    throw new Error("BETTER_AUTH_URL is not defined in the environment variables.");
-  }
+  const env = getEnv();
 
   return betterAuth({
     appName: "TransitFlow",
-    baseURL,
-    secret,
-    trustedOrigins,
+    baseURL: env.BETTER_AUTH_URL,
+    secret: env.BETTER_AUTH_SECRET,
+    trustedOrigins: [env.FRONTEND_URL],
     database: mongodbAdapter(database, { client }),
     emailAndPassword: {
       enabled: true,
