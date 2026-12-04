@@ -15,6 +15,12 @@ import {
   type SerializedOperatorInvitation,
 } from "../types/operator-invitation.js";
 import {
+  OPERATOR_MEMBERSHIP_ROLES,
+  OPERATOR_MEMBERSHIPS_COLLECTION,
+  type OperatorMembershipDocument,
+  type OperatorMembershipRole,
+} from "../types/operator-membership.js";
+import {
   calculateInvitationExpiry,
   getEffectiveInvitationStatus,
 } from "../utils/invitation.js";
@@ -74,7 +80,7 @@ export class InviteOwnEmailError extends Error {
 }
 
 export class UserAlreadyAssignedToOperatorError extends Error {
-  constructor(message = "This user already belongs to an operator") {
+  constructor(message = "This user already belongs to this operator") {
     super(message);
     this.name = "UserAlreadyAssignedToOperatorError";
   }
@@ -148,7 +154,7 @@ export class InvitationUserNotFoundError extends Error {
 }
 
 export class InvitationUserAlreadyAssignedError extends Error {
-  constructor(message = "You already belong to an operator") {
+  constructor(message = "You already belong to this operator") {
     super(message);
     this.name = "InvitationUserAlreadyAssignedError";
   }
@@ -344,12 +350,7 @@ export async function createOperatorInvitation(
     email: { $regex: `^${escapeRegex(email)}$`, $options: "i" },
   });
   if (existingUser) {
-    if (existingUser.operatorId !== undefined && existingUser.operatorId !== null) {
-      throw new UserAlreadyAssignedToOperatorError();
-    }
-    if (existingUser.role !== "PASSENGER") {
-      throw new UserRoleIncompatibleError();
-    }
+    await assertUserCanBeInvitedToOperator(existingUser, parsedOperatorId);
   }
 
   const now = new Date();
@@ -593,23 +594,113 @@ function normalizeEmail(value: unknown): string | null {
 }
 
 /**
- * True when a stored operatorId is absent/null (i.e. the user is unassigned).
- * Empty strings are also treated as unassigned.
+ * True when a stored operatorId is absent/null (i.e. the account has no
+ * legacy company assignment). An empty string is invalid and fails closed.
  */
 function isUnassignedOperatorId(value: unknown): boolean {
-  return value === undefined || value === null || value === "";
+  return value === undefined || value === null;
+}
+
+function isOperatorMembershipRole(value: unknown): value is OperatorMembershipRole {
+  return (
+    typeof value === "string" &&
+    (OPERATOR_MEMBERSHIP_ROLES as readonly string[]).includes(value)
+  );
+}
+
+/** Resolves Better Auth's logical user id to the ObjectId stored by its adapter. */
+function getStoredUserObjectId(user: Document): ObjectId | null {
+  const storedId = user._id ?? user.id;
+  if (storedId instanceof ObjectId) return storedId;
+  if (isObjectIdString(storedId)) return new ObjectId(storedId);
+  return null;
+}
+
+/**
+ * Allows an existing account to be invited to another operator while keeping
+ * its existing company relationship intact. Memberships already attached to
+ * the target operator (except REMOVED ones) are rejected.
+ */
+async function assertUserCanBeInvitedToOperator(
+  user: Document,
+  targetOperatorId: ObjectId,
+): Promise<void> {
+  const userId = getStoredUserObjectId(user);
+  if (!userId) {
+    throw new UserRoleIncompatibleError();
+  }
+
+  const memberships = getDatabase().collection<OperatorMembershipDocument>(
+    OPERATOR_MEMBERSHIPS_COLLECTION,
+  );
+  const existingMembership = await memberships.findOne({
+    userId,
+    operatorId: targetOperatorId,
+  });
+
+  if (existingMembership && existingMembership.status !== "REMOVED") {
+    throw new UserAlreadyAssignedToOperatorError();
+  }
+
+  const legacyOperatorId = user.operatorId;
+
+  if (user.role === "PASSENGER") {
+    if (isUnassignedOperatorId(legacyOperatorId)) return;
+
+    if (
+      existingMembership?.status === "REMOVED" &&
+      isObjectIdString(legacyOperatorId) &&
+      new ObjectId(legacyOperatorId).equals(targetOperatorId)
+    ) {
+      return;
+    }
+
+    if (
+      isObjectIdString(legacyOperatorId) &&
+      new ObjectId(legacyOperatorId).equals(targetOperatorId)
+    ) {
+      throw new UserAlreadyAssignedToOperatorError();
+    }
+
+    throw new UserRoleIncompatibleError();
+  }
+
+  if (!isOperatorMembershipRole(user.role) || !isObjectIdString(legacyOperatorId)) {
+    throw new UserRoleIncompatibleError();
+  }
+
+  const assignedOperatorId = new ObjectId(legacyOperatorId);
+  if (assignedOperatorId.equals(targetOperatorId)) {
+    if (existingMembership?.status === "REMOVED") return;
+    throw new UserAlreadyAssignedToOperatorError();
+  }
+
+  // During migration, an operator-specific global role plus operatorId is
+  // accepted as evidence of an existing legacy membership in another company.
+  const legacyOperator = await getDatabase()
+    .collection<OperatorDocument>(OPERATORS_COLLECTION)
+    .findOne({ _id: assignedOperatorId });
+
+  if (!legacyOperator) {
+    throw new UserRoleIncompatibleError();
+  }
 }
 
 /**
  * Accepts an invitation for the authenticated user.
  *
- * Runs in a single transaction that (a) promotes the user PASSENGER →
- * invitation role with the operator id, and (b) marks the invitation ACCEPTED.
- * Any failure throws, aborting both writes. Expiry is committed as EXPIRED
- * outside the transaction so the state is not rolled back.
+ * Runs in one transaction that:
+ * - creates or reactivates the user's membership in the invited operator;
+ * - preserves an existing legacy company assignment when the user already
+ *   belongs to a different operator;
+ * - marks this invitation ACCEPTED without revoking other operators'
+ *   invitations.
+ *
+ * Any failure aborts all transaction writes. Expiry is committed as EXPIRED
+ * outside the transaction so that state is not rolled back.
  *
  * Fails closed on `emailVerified !== true` — the value is read from MongoDB
- * inside the transaction, never from the client or the cached session.
+ * inside the transaction, never from the client or cached session.
  */
 export async function acceptOperatorInvitation(
   acceptingUserId: string,
@@ -621,6 +712,9 @@ export async function acceptOperatorInvitation(
   );
   const operators = database.collection<OperatorDocument>(OPERATORS_COLLECTION);
   const users = database.collection<Document>(BETTER_AUTH_USER_COLLECTION);
+  const memberships = database.collection<OperatorMembershipDocument>(
+    OPERATOR_MEMBERSHIPS_COLLECTION,
+  );
 
   const tokenHash = hashInvitationToken(token);
   const now = new Date();
@@ -678,44 +772,137 @@ export async function acceptOperatorInvitation(
           throw new InvitationEmailMismatchError();
         }
 
-        if (!isUnassignedOperatorId(user.operatorId)) {
-          throw new InvitationUserAlreadyAssignedError();
-        }
-        if (user.role !== "PASSENGER") {
+        const operatorIdHex = invitation.operatorId.toHexString();
+        const acceptingUserObjectId = getStoredUserObjectId(user);
+        if (!acceptingUserObjectId) {
           throw new InvitationUserRoleConflictError();
         }
 
-        const operatorIdHex = invitation.operatorId.toHexString();
+        const existingMembership = await memberships.findOne(
+          { userId: acceptingUserObjectId, operatorId: invitation.operatorId },
+          { session },
+        );
+        if (existingMembership && existingMembership.status !== "REMOVED") {
+          throw new InvitationUserAlreadyAssignedError();
+        }
 
-        // (A) Promote the user — conditional on every invariant re-checked above.
+        const legacyOperatorId = user.operatorId;
+        let preserveLegacyCompanyAssignment = false;
+
+        if (user.role === "PASSENGER") {
+          if (!isUnassignedOperatorId(legacyOperatorId)) {
+            const isRejoiningSameLegacyOperator =
+              existingMembership?.status === "REMOVED" &&
+              isObjectIdString(legacyOperatorId) &&
+              new ObjectId(legacyOperatorId).equals(invitation.operatorId);
+
+            if (!isRejoiningSameLegacyOperator) {
+              throw new InvitationUserRoleConflictError();
+            }
+          }
+        } else if (isOperatorMembershipRole(user.role)) {
+          if (!isObjectIdString(legacyOperatorId)) {
+            throw new InvitationUserRoleConflictError();
+          }
+
+          const legacyOperatorObjectId = new ObjectId(legacyOperatorId);
+          const legacyOperator = await operators.findOne(
+            { _id: legacyOperatorObjectId },
+            { session },
+          );
+          if (!legacyOperator) {
+            throw new InvitationUserRoleConflictError();
+          }
+
+          if (legacyOperatorObjectId.equals(invitation.operatorId)) {
+            if (!existingMembership || existingMembership.status !== "REMOVED") {
+              throw new InvitationUserAlreadyAssignedError();
+            }
+          } else {
+            // This account already has a legacy company assignment. Preserve it
+            // so existing endpoints for that company keep working during migration.
+            preserveLegacyCompanyAssignment = true;
+          }
+        } else {
+          // PLATFORM_ADMIN and any unknown global roles cannot join as staff.
+          throw new InvitationUserRoleConflictError();
+        }
+
+        // Conditional write guards against account changes racing acceptance.
+        // For a user who already belongs to another operator, we update only
+        // updatedAt and deliberately preserve the legacy role/operatorId mirror.
+        const commonUserFilter = {
+          role: user.role,
+          emailVerified: true,
+          email: { $regex: `^${escapeRegex(userEmail)}$`, $options: "i" },
+          ...(preserveLegacyCompanyAssignment
+            ? { operatorId: legacyOperatorId }
+            : {
+                $or: [
+                  { operatorId: { $exists: false } },
+                  { operatorId: null },
+                  ...(existingMembership?.status === "REMOVED" &&
+                  isObjectIdString(legacyOperatorId) &&
+                  new ObjectId(legacyOperatorId).equals(invitation.operatorId)
+                    ? [{ operatorId: legacyOperatorId }]
+                    : []),
+                ],
+              }),
+        };
+
         const userUpdate = await users.updateOne(
           {
-            // betterAuthUserFilter already contributes its own `$or`, so the
-            // operatorId predicate is nested under `$and` instead of overwriting it.
-            $and: [
-              betterAuthUserFilter(acceptingUserId),
-              {
-                role: "PASSENGER",
-                emailVerified: true,
-                email: { $regex: `^${escapeRegex(userEmail)}$`, $options: "i" },
-                // Only an absent or explicit-null operatorId counts as unassigned.
-                // An empty string is deliberately rejected.
-                $or: [{ operatorId: { $exists: false } }, { operatorId: null }],
-              },
-            ],
+            $and: [betterAuthUserFilter(acceptingUserId), commonUserFilter],
           },
           {
-            $set: {
-              role: invitation.role,
-              operatorId: operatorIdHex,
-              updatedAt: now,
-            },
+            $set: preserveLegacyCompanyAssignment
+              ? { updatedAt: now }
+              : {
+                  role: invitation.role,
+                  operatorId: operatorIdHex,
+                  updatedAt: now,
+                },
           },
           { session },
         );
         if (userUpdate.matchedCount !== 1) {
-          // Lost a race (role/operatorId/email changed) — abort the transaction.
           throw new InvitationAcceptanceConflictError();
+        }
+
+        // Create or reactivate the target-company membership. Other company
+        // memberships are not modified.
+        if (existingMembership) {
+          const reactivated = await memberships.updateOne(
+            { _id: existingMembership._id, status: "REMOVED" },
+            {
+              $set: {
+                role: invitation.role,
+                status: "ACTIVE",
+                updatedAt: now,
+              },
+              $unset: {
+                removedAt: "",
+                suspendedAt: "",
+              },
+            },
+            { session },
+          );
+          if (reactivated.matchedCount !== 1) {
+            throw new InvitationAcceptanceConflictError();
+          }
+        } else {
+          await memberships.insertOne(
+            {
+              _id: new ObjectId(),
+              userId: acceptingUserObjectId,
+              operatorId: invitation.operatorId,
+              role: invitation.role,
+              status: "ACTIVE",
+              createdAt: now,
+              updatedAt: now,
+            },
+            { session },
+          );
         }
 
         // (B) Mark the invitation accepted — conditional on PENDING + unexpired.
@@ -740,27 +927,9 @@ export async function acceptOperatorInvitation(
           throw new InvitationAcceptanceConflictError();
         }
 
-        // The user now belongs to this operator: revoke other still-valid
-        // pending invitations for the same email. Expired ones are skipped (they
-        // keep EXPIRED) and already-accepted/revoked ones are untouched.
-        await invitations.updateMany(
-          {
-            email: invitationEmail,
-            status: "PENDING",
-            expiresAt: { $gt: now },
-            _id: { $ne: invitation._id },
-          },
-          {
-            $set: {
-              status: "REVOKED",
-              revokedAt: now,
-              revokeReason: "Another operator invitation was accepted",
-              updatedAt: now,
-            },
-          },
-          { session },
-        );
-
+        // Do not revoke invitations from other operators. Memberships are
+        // company-scoped, so one accepted invitation must not invalidate a
+        // separate company's invitation for the same user.
         const acceptedDoc: OperatorInvitationDocument = {
           ...invitation,
           status: "ACCEPTED",

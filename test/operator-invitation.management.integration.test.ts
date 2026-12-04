@@ -338,10 +338,43 @@ test("create: rejects self-invitation", { skip: !RUN }, async () => {
   assert.match(response.json.message, /own email/i);
 });
 
-test("create: rejects existing user already assigned to an operator", { skip: !RUN }, async () => {
-  const response = await createInvite(owner!.client, otherOwner!.email);
+test("create: allows an existing member of another operator to be invited", { skip: !RUN }, async () => {
+  const existingUserId = new ObjectId!(otherOwner!.userId);
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: existingUserId,
+    operatorId: new ObjectId!(otherOperatorId),
+    role: "OPERATOR_OWNER",
+    status: "ACTIVE",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  const response = await createInvite(owner!.client, otherOwner!.email, "OPERATOR_MANAGER");
+  assert.equal(response.status, 201, response.text);
+  assert.equal(response.json.data.operatorId, ownerOperatorId);
+  assert.equal(response.json.data.role, "OPERATOR_MANAGER");
+});
+
+test("create: rejects a user who already has an active membership in the target operator", { skip: !RUN }, async () => {
+  const staff = await createUser("OPERATOR_MANAGER", "already-target-member");
+  await db!.collection("user").updateOne(
+    { email: staff.email },
+    { $set: { operatorId: otherOperatorId } },
+  );
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: new ObjectId!(staff.userId),
+    operatorId: new ObjectId!(ownerOperatorId),
+    role: "OPERATOR_MANAGER",
+    status: "ACTIVE",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  const response = await createInvite(owner!.client, staff.email);
   assert.equal(response.status, 409);
-  assert.match(response.json.message, /already belongs to an operator/i);
+  assert.match(response.json.message, /already belongs to this operator/i);
 });
 
 test("create: rejects existing user with incompatible role", { skip: !RUN }, async () => {

@@ -358,6 +358,14 @@ test("accept: manager invitation promotes user atomically", { skip: !RUN }, asyn
   assert.equal(user.role, "OPERATOR_MANAGER");
   assert.equal(user.operatorId, ownerOperatorId);
 
+  const membership = await db!.collection("operator_memberships").findOne({
+    userId: new ObjectId!(passenger.userId),
+    operatorId: new ObjectId!(ownerOperatorId),
+  });
+  assert.ok(membership);
+  assert.equal(membership.role, "OPERATOR_MANAGER");
+  assert.equal(membership.status, "ACTIVE");
+
   const doc = await inviteDoc(invitation.id);
   assert.equal(doc.status, "ACCEPTED");
   assert.ok(doc.acceptedAt instanceof Date);
@@ -454,32 +462,111 @@ test("security: email not verified -> 403 and no writes", { skip: !RUN }, async 
   assert.equal(user.operatorId ?? null, null);
 });
 
-test("security: user already assigned -> 409", { skip: !RUN }, async () => {
-  const passenger = await createUser("PASSENGER", "already-assigned", { verified: true });
-  await db!
-    .collection("user")
-    .updateOne({ email: passenger.email }, { $set: { operatorId: otherOperatorId } });
-  // Seeded directly: Stage 2 creation correctly refuses already-assigned users.
-  const invitation = await seedInvitation(passenger.email);
+test("multi-company: existing staff member joins another operator without losing the first", { skip: !RUN }, async () => {
+  const staff = await createUser("OPERATOR_MANAGER", "already-assigned", { verified: true });
+  await db!.collection("user").updateOne(
+    { email: staff.email },
+    { $set: { operatorId: otherOperatorId } },
+  );
+  const otherMembership = {
+    _id: new ObjectId!(),
+    userId: new ObjectId!(staff.userId),
+    operatorId: new ObjectId!(otherOperatorId),
+    role: "OPERATOR_MANAGER",
+    status: "ACTIVE",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+  await db!.collection("operator_memberships").insertOne(otherMembership);
 
-  const response = await acceptance(passenger, invitation.token);
-  assert.equal(response.status, 409);
-  assert.equal((await inviteDoc(invitation.id)).status, "PENDING");
+  const invitation = await seedInvitation(staff.email, "COUNTER_AGENT");
+  const response = await acceptance(staff, invitation.token);
+  assert.equal(response.status, 200, response.text);
+  assert.equal(response.json.data.operatorId, ownerOperatorId);
+  assert.equal(response.json.data.role, "COUNTER_AGENT");
 
-  const user = await userDoc(passenger.email);
-  assert.equal(user.operatorId, otherOperatorId, "existing assignment must be untouched");
+  const user = await userDoc(staff.email);
+  assert.equal(user.role, "OPERATOR_MANAGER", "legacy global role must remain compatible");
+  assert.equal(user.operatorId, otherOperatorId, "original company assignment must be preserved");
+
+  const memberships = await db!.collection("operator_memberships").find({
+    userId: new ObjectId!(staff.userId),
+  }).toArray();
+  assert.equal(memberships.length, 2);
+  assert.deepEqual(
+    memberships.map((membership) => [membership.operatorId.toHexString(), membership.role, membership.status]).sort(),
+    [
+      [otherOperatorId, "OPERATOR_MANAGER", "ACTIVE"],
+      [ownerOperatorId, "COUNTER_AGENT", "ACTIVE"],
+    ].sort(),
+  );
+  assert.equal((await inviteDoc(invitation.id)).status, "ACCEPTED");
 });
 
-test("security: user role not PASSENGER -> 409", { skip: !RUN }, async () => {
-  const manager = await createUser("OPERATOR_MANAGER", "role-conflict", { verified: true });
-  const invitation = await seedInvitation(manager.email);
+test("membership: active target membership is rejected and removed membership is reactivated", { skip: !RUN }, async () => {
+  const alreadyMember = await createUser("OPERATOR_MANAGER", "active-target-member", { verified: true });
+  await db!.collection("user").updateOne(
+    { email: alreadyMember.email },
+    { $set: { operatorId: ownerOperatorId } },
+  );
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: new ObjectId!(alreadyMember.userId),
+    operatorId: new ObjectId!(ownerOperatorId),
+    role: "OPERATOR_MANAGER",
+    status: "ACTIVE",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
 
-  const response = await acceptance(manager, invitation.token);
+  const duplicateInvitation = await seedInvitation(alreadyMember.email);
+  const duplicateResponse = await acceptance(alreadyMember, duplicateInvitation.token);
+  assert.equal(duplicateResponse.status, 409);
+  assert.equal((await inviteDoc(duplicateInvitation.id)).status, "PENDING");
+
+  const removedMember = await createUser("OPERATOR_MANAGER", "removed-target-member", { verified: true });
+  await db!.collection("user").updateOne(
+    { email: removedMember.email },
+    { $set: { operatorId: ownerOperatorId } },
+  );
+  const createdAt = new Date(Date.now() - 86_400_000);
+  const removedMembershipId = new ObjectId!();
+  await db!.collection("operator_memberships").insertOne({
+    _id: removedMembershipId,
+    userId: new ObjectId!(removedMember.userId),
+    operatorId: new ObjectId!(ownerOperatorId),
+    role: "OPERATOR_MANAGER",
+    status: "REMOVED",
+    createdAt,
+    updatedAt: createdAt,
+    removedAt: createdAt,
+  });
+
+  const rejoinInvitation = await seedInvitation(removedMember.email, "COUNTER_AGENT");
+  const rejoinResponse = await acceptance(removedMember, rejoinInvitation.token);
+  assert.equal(rejoinResponse.status, 200, rejoinResponse.text);
+
+  const reactivated = await db!.collection("operator_memberships").findOne({
+    _id: removedMembershipId,
+  });
+  assert.ok(reactivated);
+  assert.equal(reactivated.role, "COUNTER_AGENT");
+  assert.equal(reactivated.status, "ACTIVE");
+  assert.equal(reactivated.createdAt.getTime(), createdAt.getTime());
+  assert.equal(reactivated.removedAt, undefined);
+  assert.ok(reactivated.updatedAt.getTime() > createdAt.getTime());
+});
+
+test("security: platform administrator cannot join as operator staff", { skip: !RUN }, async () => {
+  const admin = await createUser("PLATFORM_ADMIN", "role-conflict", { verified: true });
+  const invitation = await seedInvitation(admin.email);
+
+  const response = await acceptance(admin, invitation.token);
   assert.equal(response.status, 409);
   assert.equal((await inviteDoc(invitation.id)).status, "PENDING");
 
-  const user = await userDoc(manager.email);
-  assert.equal(user.role, "OPERATOR_MANAGER");
+  const user = await userDoc(admin.email);
+  assert.equal(user.role, "PLATFORM_ADMIN");
   assert.equal(user.operatorId ?? null, null);
 });
 
@@ -593,26 +680,37 @@ test("concurrency: same token accepted twice -> exactly one success", { skip: !R
   assert.equal(user.operatorId, ownerOperatorId);
 });
 
-test("concurrency: two operators' invitations for one user -> one wins", { skip: !RUN }, async () => {
+test("concurrency: invitations from two operators create two memberships", { skip: !RUN }, async () => {
   const passenger = await createUser("PASSENGER", "concurrent-two", { verified: true });
-  const first = await createInvite(owner!.client, passenger.email);
-  const second = await createInvite(otherOwner!.client, passenger.email);
+  const first = await createInvite(owner!.client, passenger.email, "OPERATOR_MANAGER");
+  const second = await createInvite(otherOwner!.client, passenger.email, "COUNTER_AGENT");
   const cookie = cookieHeader(passenger.client);
 
   const responses = await Promise.all([
     http(null, "POST", "/api/invitations/accept", { body: { token: first.token }, rawCookie: cookie }),
     http(null, "POST", "/api/invitations/accept", { body: { token: second.token }, rawCookie: cookie }),
   ]);
-  const statuses = responses.map((r) => r.status).sort();
-  assert.equal(statuses.filter((s) => s === 200).length, 1, `statuses=${statuses}`);
+  const statuses = responses.map((r) => r.status);
+  assert.deepEqual(statuses.sort(), [200, 200], `statuses=${statuses}`);
 
   const user = await userDoc(passenger.email);
-  const acceptedCount = await db!.collection("operatorInvitations").countDocuments({
-    email: passenger.email,
-    status: "ACCEPTED",
-  });
-  assert.equal(acceptedCount, 1);
   assert.ok(["OPERATOR_MANAGER", "COUNTER_AGENT"].includes(user.role));
+  assert.ok([ownerOperatorId, otherOperatorId].includes(user.operatorId));
+
+  const memberships = await db!.collection("operator_memberships").find({
+    userId: new ObjectId!(passenger.userId),
+  }).toArray();
+  assert.equal(memberships.length, 2);
+  assert.deepEqual(
+    memberships.map((membership) => [membership.operatorId.toHexString(), membership.role, membership.status]).sort(),
+    [
+      [ownerOperatorId, "OPERATOR_MANAGER", "ACTIVE"],
+      [otherOperatorId, "COUNTER_AGENT", "ACTIVE"],
+    ].sort(),
+  );
+
+  assert.equal((await inviteDoc(first.id)).status, "ACCEPTED");
+  assert.equal((await inviteDoc(second.id)).status, "ACCEPTED");
 });
 
 test("concurrency: acceptance vs revocation -> one transition wins", { skip: !RUN }, async () => {
@@ -645,10 +743,10 @@ test("concurrency: acceptance vs revocation -> one transition wins", { skip: !RU
 // 23-24. Cross-operator cleanup
 // ---------------------------------------------------------------------------
 
-test("cross-operator: acceptance revokes other valid pending invitations", { skip: !RUN }, async () => {
-  const passenger = await createUser("PASSENGER", "cross-cleanup", { verified: true });
-  const primary = await createInvite(owner!.client, passenger.email);
-  const secondary = await createInvite(otherOwner!.client, passenger.email);
+test("multi-company: accepting one operator invitation preserves another company's invitation", { skip: !RUN }, async () => {
+  const passenger = await createUser("PASSENGER", "cross-company-pending", { verified: true });
+  const primary = await createInvite(owner!.client, passenger.email, "OPERATOR_MANAGER");
+  const secondary = await createInvite(otherOwner!.client, passenger.email, "COUNTER_AGENT");
   const expired = await createInvite(otherOwner!.client, inviteEmail("cross-expired"));
 
   await db!
@@ -658,15 +756,28 @@ test("cross-operator: acceptance revokes other valid pending invitations", { ski
       { $set: { expiresAt: new Date(Date.now() - 60_000) } },
     );
 
-  const response = await acceptance(passenger, primary.token);
-  assert.equal(response.status, 200, response.text);
+  const firstResponse = await acceptance(passenger, primary.token);
+  assert.equal(firstResponse.status, 200, firstResponse.text);
 
-  const secondaryDoc = await inviteDoc(secondary.id);
-  assert.equal(secondaryDoc.status, "REVOKED");
-  assert.equal(secondaryDoc.revokeReason, "Another operator invitation was accepted");
-  assert.ok(secondaryDoc.revokedAt instanceof Date);
+  const secondaryAfterFirst = await inviteDoc(secondary.id);
+  assert.equal(secondaryAfterFirst.status, "PENDING");
+  assert.equal(secondaryAfterFirst.revokedAt, undefined);
 
-  // The expired invitation must not be relabelled REVOKED.
+  // The second operator's invitation remains independently usable.
+  const secondResponse = await acceptance(passenger, secondary.token);
+  assert.equal(secondResponse.status, 200, secondResponse.text);
+  assert.equal((await inviteDoc(secondary.id)).status, "ACCEPTED");
+
+  const memberships = await db!.collection("operator_memberships").find({
+    userId: new ObjectId!(passenger.userId),
+  }).toArray();
+  assert.equal(memberships.length, 2);
+  assert.deepEqual(
+    memberships.map((membership) => membership.operatorId.toHexString()).sort(),
+    [ownerOperatorId, otherOperatorId].sort(),
+  );
+
+  // Expired pending invitations are not revoked as a side effect either.
   const expiredDoc = await inviteDoc(expired.id);
   assert.notEqual(expiredDoc.status, "REVOKED");
 });

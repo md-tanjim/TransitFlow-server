@@ -69,7 +69,7 @@ export function handleInvitationError(
   }
 
   if (error instanceof UserAlreadyAssignedToOperatorError) {
-    res.status(409).json({ success: false, message: "This user already belongs to an operator" });
+    res.status(409).json({ success: false, message: "This user already belongs to this operator" });
     return;
   }
 
@@ -122,7 +122,7 @@ export function handleInvitationError(
   }
 
   if (error instanceof InvitationUserAlreadyAssignedError) {
-    res.status(409).json({ success: false, message: "You already belong to an operator" });
+    res.status(409).json({ success: false, message: "You already belong to this operator" });
     return;
   }
 
