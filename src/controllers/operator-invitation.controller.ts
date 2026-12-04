@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 
 import {
+  acceptOperatorInvitation as acceptOperatorInvitationService,
   createOperatorInvitation as createOperatorInvitationService,
   DuplicatePendingInvitationError,
   getInvitationByToken,
@@ -8,9 +9,16 @@ import {
   InvalidInvitationRoleError,
   InvalidInvitationTokenError,
   InvalidOperatorIdError,
+  InvitationAcceptanceConflictError,
+  InvitationEmailMismatchError,
+  InvitationEmailNotVerifiedError,
   InvitationExpiredError,
   InvitationNotFoundError,
   InvitationNotPendingError,
+  InvitationOperatorNotApprovedError,
+  InvitationUserAlreadyAssignedError,
+  InvitationUserNotFoundError,
+  InvitationUserRoleConflictError,
   InviteOwnEmailError,
   listOperatorInvitations as listOperatorInvitationsService,
   OperatorNotApprovedError,
@@ -20,37 +28,14 @@ import {
   UserAlreadyAssignedToOperatorError,
   UserRoleIncompatibleError,
 } from "../services/operator-invitation.service.js";
+import { getOwnerContext } from "../utils/owner-context.js";
 import type {
+  AcceptOperatorInvitationInput,
   CreateOperatorInvitationInput,
   InvitationTokenParams,
   ListOperatorInvitationsQuery,
   OperatorInvitationIdParams,
 } from "../validations/operator-invitation.validation.js";
-
-/**
- * Resolves the authenticated owner's user id and operator id exclusively from
- * the session. Controllers never read either from the body, query or params.
- */
-function getOwnerContext(
-  req: Request,
-  res: Response,
-): { ownerUserId: string; operatorId: string } | null {
-  if (!req.auth) {
-    res.status(401).json({ success: false, message: "Authentication required" });
-    return null;
-  }
-
-  const operatorId = req.auth.user.operatorId;
-  if (typeof operatorId !== "string" || operatorId === "") {
-    res.status(403).json({
-      success: false,
-      message: "You do not have access to this operator",
-    });
-    return null;
-  }
-
-  return { ownerUserId: req.auth.user.id, operatorId };
-}
 
 /** Maps invitation domain errors to HTTP responses; forwards everything else. */
 export function handleInvitationError(
@@ -111,6 +96,49 @@ export function handleInvitationError(
 
   if (error instanceof InvitationExpiredError) {
     res.status(410).json({ success: false, message: "Invitation has expired" });
+    return;
+  }
+
+  // --- Acceptance-specific mappings ---
+  if (error instanceof InvitationEmailMismatchError) {
+    res.status(403).json({
+      success: false,
+      message: "This invitation was issued to a different email address",
+    });
+    return;
+  }
+
+  if (error instanceof InvitationEmailNotVerifiedError) {
+    res.status(403).json({
+      success: false,
+      message: "You must verify your email address before accepting an invitation",
+    });
+    return;
+  }
+
+  if (error instanceof InvitationUserNotFoundError) {
+    res.status(404).json({ success: false, message: "User not found" });
+    return;
+  }
+
+  if (error instanceof InvitationUserAlreadyAssignedError) {
+    res.status(409).json({ success: false, message: "You already belong to an operator" });
+    return;
+  }
+
+  if (error instanceof InvitationUserRoleConflictError) {
+    res.status(409).json({
+      success: false,
+      message: "Your account role cannot accept this invitation",
+    });
+    return;
+  }
+
+  if (
+    error instanceof InvitationOperatorNotApprovedError ||
+    error instanceof InvitationAcceptanceConflictError
+  ) {
+    res.status(409).json({ success: false, message: error.message });
     return;
   }
 
@@ -237,6 +265,37 @@ export async function getPublicInvitation(
     if (error instanceof InvalidInvitationTokenError) {
       res.setHeader("Cache-Control", "no-store");
     }
+    handleInvitationError(error, res, next);
+  }
+}
+
+/**
+ * POST /api/invitations/accept (authenticated).
+ * The accepting user id comes exclusively from the session; the body carries
+ * only the token.
+ */
+export async function acceptOperatorInvitation(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  res.setHeader("Cache-Control", "no-store");
+
+  try {
+    if (!req.auth) {
+      res.status(401).json({ success: false, message: "Authentication required" });
+      return;
+    }
+
+    const { token } = req.body as AcceptOperatorInvitationInput;
+    const result = await acceptOperatorInvitationService(req.auth.user.id, token);
+
+    res.status(200).json({
+      success: true,
+      message: "Invitation accepted",
+      data: result,
+    });
+  } catch (error) {
     handleInvitationError(error, res, next);
   }
 }

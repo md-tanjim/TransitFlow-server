@@ -77,3 +77,22 @@ export const invitationTokenParamsSchema = z
   .strict();
 
 export type InvitationTokenParams = z.infer<typeof invitationTokenParamsSchema>;
+
+/**
+ * POST /api/invitations/accept.
+ *
+ * Only the token is accepted — user id, email, role and operatorId are always
+ * derived server-side from the authenticated session and the stored invitation.
+ */
+export const acceptOperatorInvitationSchema = z
+  .object({
+    token: z
+      .string()
+      .length(INVITATION_TOKEN_LENGTH, `must be a ${INVITATION_TOKEN_LENGTH}-character base64url token`)
+      .regex(/^[A-Za-z0-9_-]+$/, "must be base64url-encoded"),
+  })
+  .strict();
+
+export type AcceptOperatorInvitationInput = z.infer<
+  typeof acceptOperatorInvitationSchema
+>;

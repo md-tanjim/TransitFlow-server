@@ -9,6 +9,7 @@ import { createAdminOperatorRouter } from "./routes/admin.operator.routes.js";
 import { createInvitationRouter } from "./routes/invitation.routes.js";
 import { createOperatorInvitationRouter } from "./routes/operator-invitation.routes.js";
 import { createOperatorRouter } from "./routes/operator.routes.js";
+import { createOperatorStaffRouter } from "./routes/operator-staff.routes.js";
 
 export function createApp(auth: Auth) {
   const app = express();
@@ -47,7 +48,9 @@ export function createApp(auth: Auth) {
 
   app.use("/api/operator/invitations", createOperatorInvitationRouter(auth));
 
-  app.use("/api/invitations", createInvitationRouter());
+  app.use("/api/operator/staff", createOperatorStaffRouter(auth));
+
+  app.use("/api/invitations", createInvitationRouter(auth));
 
   // 5. Centralized error handler (must be last).
   app.use(errorHandler);

@@ -1,7 +1,7 @@
 import { MongoServerError, ObjectId } from "mongodb";
 import type { Document, Filter } from "mongodb";
 
-import { getDatabase } from "../config/db.js";
+import { getClient, getDatabase } from "../config/db.js";
 import {
   OPERATORS_COLLECTION,
   type OperatorDocument,
@@ -123,6 +123,59 @@ export class InvalidInvitationTokenError extends Error {
 }
 
 // ---------------------------------------------------------------------------
+// Acceptance domain errors (Stage 3)
+// ---------------------------------------------------------------------------
+
+export class InvitationEmailMismatchError extends Error {
+  constructor(message = "This invitation was issued to a different email address") {
+    super(message);
+    this.name = "InvitationEmailMismatchError";
+  }
+}
+
+export class InvitationEmailNotVerifiedError extends Error {
+  constructor(message = "You must verify your email address before accepting an invitation") {
+    super(message);
+    this.name = "InvitationEmailNotVerifiedError";
+  }
+}
+
+export class InvitationUserNotFoundError extends Error {
+  constructor(message = "User not found") {
+    super(message);
+    this.name = "InvitationUserNotFoundError";
+  }
+}
+
+export class InvitationUserAlreadyAssignedError extends Error {
+  constructor(message = "You already belong to an operator") {
+    super(message);
+    this.name = "InvitationUserAlreadyAssignedError";
+  }
+}
+
+export class InvitationUserRoleConflictError extends Error {
+  constructor(message = "Your account role cannot accept this invitation") {
+    super(message);
+    this.name = "InvitationUserRoleConflictError";
+  }
+}
+
+export class InvitationOperatorNotApprovedError extends Error {
+  constructor(message = "This operator is not approved") {
+    super(message);
+    this.name = "InvitationOperatorNotApprovedError";
+  }
+}
+
+export class InvitationAcceptanceConflictError extends Error {
+  constructor(message = "The invitation could not be accepted") {
+    super(message);
+    this.name = "InvitationAcceptanceConflictError";
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
@@ -150,6 +203,12 @@ export interface PublicInvitationMetadata {
   status: OperatorInvitationStatus;
   expiresAt: string;
   companyName: string;
+}
+
+export interface AcceptedOperatorInvitation {
+  invitation: SerializedOperatorInvitation;
+  role: OperatorInvitationRole;
+  operatorId: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -524,4 +583,248 @@ export async function getInvitationByToken(
     expiresAt: doc.expiresAt.toISOString(),
     companyName: operator?.companyName ?? "",
   };
+}
+
+/**
+ * Normalizes an email for comparison (trim + lowercase).
+ */
+function normalizeEmail(value: unknown): string | null {
+  return typeof value === "string" ? value.trim().toLowerCase() : null;
+}
+
+/**
+ * True when a stored operatorId is absent/null (i.e. the user is unassigned).
+ * Empty strings are also treated as unassigned.
+ */
+function isUnassignedOperatorId(value: unknown): boolean {
+  return value === undefined || value === null || value === "";
+}
+
+/**
+ * Accepts an invitation for the authenticated user.
+ *
+ * Runs in a single transaction that (a) promotes the user PASSENGER →
+ * invitation role with the operator id, and (b) marks the invitation ACCEPTED.
+ * Any failure throws, aborting both writes. Expiry is committed as EXPIRED
+ * outside the transaction so the state is not rolled back.
+ *
+ * Fails closed on `emailVerified !== true` — the value is read from MongoDB
+ * inside the transaction, never from the client or the cached session.
+ */
+export async function acceptOperatorInvitation(
+  acceptingUserId: string,
+  token: string,
+): Promise<AcceptedOperatorInvitation> {
+  const database = getDatabase();
+  const invitations = database.collection<OperatorInvitationDocument>(
+    OPERATOR_INVITATIONS_COLLECTION,
+  );
+  const operators = database.collection<OperatorDocument>(OPERATORS_COLLECTION);
+  const users = database.collection<Document>(BETTER_AUTH_USER_COLLECTION);
+
+  const tokenHash = hashInvitationToken(token);
+  const now = new Date();
+
+  //its a mongoDB session not the betterauth user session
+  const session = getClient().startSession();
+  try {
+    const outcome = await session.withTransaction(
+      async () => {
+        const invitation = await invitations.findOne({ tokenHash }, { session });
+        if (!invitation) {
+          throw new InvalidInvitationTokenError();
+        }
+
+        // Non-usable states are rejected before any write.
+        if (invitation.status === "EXPIRED") {
+          throw new InvitationExpiredError();
+        }
+        if (invitation.status !== "PENDING") {
+          throw new InvitationNotPendingError();
+        }
+
+        // Expired-but-still-PENDING: report back so we can commit EXPIRED outside
+        // the transaction (throwing here would roll the expiration back).
+        if (invitation.expiresAt.getTime() <= now.getTime()) {
+          return { kind: "expired" as const, invitationId: invitation._id };
+        }
+
+        // Defense in depth: the schema already restricts these roles.
+        if (!OPERATOR_INVITATION_ROLES.includes(invitation.role)) {
+          throw new InvitationAcceptanceConflictError();
+        }
+
+        const operator = await operators.findOne({ _id: invitation.operatorId }, { session });
+        if (!operator) {
+          throw new InvitationAcceptanceConflictError();
+        }
+        if (operator.status !== "APPROVED") {
+          throw new InvitationOperatorNotApprovedError();
+        }
+
+        const user = await users.findOne(betterAuthUserFilter(acceptingUserId), { session });
+        if (!user) {
+          throw new InvitationUserNotFoundError();
+        }
+
+        // Mandatory: fail closed unless the stored account is verified.
+        if (user.emailVerified !== true) {
+          throw new InvitationEmailNotVerifiedError();
+        }
+
+        const invitationEmail = normalizeEmail(invitation.email);
+        const userEmail = normalizeEmail(user.email);
+        if (invitationEmail === null || userEmail === null || invitationEmail !== userEmail) {
+          throw new InvitationEmailMismatchError();
+        }
+
+        if (!isUnassignedOperatorId(user.operatorId)) {
+          throw new InvitationUserAlreadyAssignedError();
+        }
+        if (user.role !== "PASSENGER") {
+          throw new InvitationUserRoleConflictError();
+        }
+
+        const operatorIdHex = invitation.operatorId.toHexString();
+
+        // (A) Promote the user — conditional on every invariant re-checked above.
+        const userUpdate = await users.updateOne(
+          {
+            // betterAuthUserFilter already contributes its own `$or`, so the
+            // operatorId predicate is nested under `$and` instead of overwriting it.
+            $and: [
+              betterAuthUserFilter(acceptingUserId),
+              {
+                role: "PASSENGER",
+                emailVerified: true,
+                email: { $regex: `^${escapeRegex(userEmail)}$`, $options: "i" },
+                // Only an absent or explicit-null operatorId counts as unassigned.
+                // An empty string is deliberately rejected.
+                $or: [{ operatorId: { $exists: false } }, { operatorId: null }],
+              },
+            ],
+          },
+          {
+            $set: {
+              role: invitation.role,
+              operatorId: operatorIdHex,
+              updatedAt: now,
+            },
+          },
+          { session },
+        );
+        if (userUpdate.matchedCount !== 1) {
+          // Lost a race (role/operatorId/email changed) — abort the transaction.
+          throw new InvitationAcceptanceConflictError();
+        }
+
+        // (B) Mark the invitation accepted — conditional on PENDING + unexpired.
+        const invitationUpdate = await invitations.updateOne(
+          {
+            _id: invitation._id,
+            tokenHash,
+            status: "PENDING",
+            expiresAt: { $gt: now },
+          },
+          {
+            $set: {
+              status: "ACCEPTED",
+              acceptedAt: now,
+              acceptedBy: acceptingUserId,
+              updatedAt: now,
+            },
+          },
+          { session },
+        );
+        if (invitationUpdate.matchedCount !== 1) {
+          throw new InvitationAcceptanceConflictError();
+        }
+
+        // The user now belongs to this operator: revoke other still-valid
+        // pending invitations for the same email. Expired ones are skipped (they
+        // keep EXPIRED) and already-accepted/revoked ones are untouched.
+        await invitations.updateMany(
+          {
+            email: invitationEmail,
+            status: "PENDING",
+            expiresAt: { $gt: now },
+            _id: { $ne: invitation._id },
+          },
+          {
+            $set: {
+              status: "REVOKED",
+              revokedAt: now,
+              revokeReason: "Another operator invitation was accepted",
+              updatedAt: now,
+            },
+          },
+          { session },
+        );
+
+        const acceptedDoc: OperatorInvitationDocument = {
+          ...invitation,
+          status: "ACCEPTED",
+          acceptedAt: now,
+          acceptedBy: acceptingUserId,
+          updatedAt: now,
+        };
+
+        return {
+          kind: "accepted" as const,
+          result: {
+            invitation: serializeInvitation(acceptedDoc),
+            role: invitation.role,
+            operatorId: operatorIdHex,
+          },
+        };
+      },
+      { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } },
+    );
+
+    if (outcome.kind === "expired") {
+      // Commit the EXPIRED state outside the transaction, then signal 410.
+      // The filter is fully conditional so it can never overwrite a concurrent
+      // ACCEPTED or REVOKED transition.
+      const expiryUpdate = await invitations.updateOne(
+        {
+          _id: outcome.invitationId,
+          tokenHash,
+          status: "PENDING",
+          expiresAt: { $lte: now },
+        },
+        { $set: { status: "EXPIRED", updatedAt: now } },
+      );
+
+      if (expiryUpdate.matchedCount === 1) {
+        throw new InvitationExpiredError();
+      }
+      // Lost the race: re-read and classify instead of assuming expiry held.
+      const current = await invitations.findOne({ tokenHash });
+      if (!current) {
+        throw new InvalidInvitationTokenError();
+      }
+      if (current.status === "PENDING") {
+        // Expiry was pushed out concurrently; it is no longer expired.
+        throw new InvitationAcceptanceConflictError();
+      }
+      if (current.status === "EXPIRED") {
+        throw new InvitationExpiredError();
+      }
+      if (current.status === "ACCEPTED" && current.acceptedBy === acceptingUserId) {
+        // Already accepted by this same user — report success rather than a
+        // spurious conflict.
+        return {
+          invitation: serializeInvitation(current),
+          role: current.role,
+          operatorId: current.operatorId.toHexString(),
+        };
+      }
+      // REVOKED, or accepted by someone else.
+      throw new InvitationNotPendingError();
+    }
+
+    return outcome.result;
+  } finally {
+    await session.endSession();
+  }
 }

@@ -10,6 +10,10 @@ import {
   OPERATOR_INVITATIONS_COLLECTION,
   type OperatorInvitationDocument,
 } from "../types/operator-invitation.js";
+import {
+  OPERATOR_MEMBERSHIPS_COLLECTION,
+  type OperatorMembershipDocument,
+} from "../types/operator-membership.js";
 
 const OLD_PENDING_REGISTRATION_INDEX = "uniq_pending_registration";
 const ACTIVE_REGISTRATION_INDEX = "uniq_active_registration";
@@ -177,6 +181,7 @@ export async function initializeIndexes(): Promise<void> {
 
   await initializeInvitationIndexes(database);
   await initializeUserOperatorIndex(database);
+  await initializeOperatorMembershipIndexes(database);
 }
 
 /**
@@ -246,4 +251,36 @@ async function initializeInvitationIndexes(database: import("mongodb").Db): Prom
 async function initializeUserOperatorIndex(database: import("mongodb").Db): Promise<void> {
   const users = database.collection("user");
   await users.createIndex({ operatorId: 1 }, { name: "user_operatorId" });
+}
+
+
+/**
+ * Ensures the operator_memberships collection indexes exist (idempotent).
+ *
+ * The unique pair index is intentionally not partial: even REMOVED memberships
+ * retain the pair's identity, so rejoining reactivates the same record instead
+ * of creating duplicate membership history.
+ */
+async function initializeOperatorMembershipIndexes(
+  database: import("mongodb").Db,
+): Promise<void> {
+  const memberships = database.collection<OperatorMembershipDocument>(
+    OPERATOR_MEMBERSHIPS_COLLECTION,
+  );
+
+  await memberships.createIndexes([
+    {
+      key: { operatorId: 1, userId: 1 },
+      name: "uniq_operator_membership",
+      unique: true,
+    },
+    {
+      key: { userId: 1, status: 1, createdAt: -1 },
+      name: "membership_user_status_createdAt",
+    },
+    {
+      key: { operatorId: 1, status: 1, role: 1, createdAt: -1 },
+      name: "membership_operator_status_role_createdAt",
+    },
+  ]);
 }
