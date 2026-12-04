@@ -23,9 +23,10 @@ export interface OperatorAddress {
  * Operator document stored in the `operators` collection.
  *
  * The collection both holds the application record and tracks the operator's
- * lifecycle via `status`. Better Auth user IDs are plain strings; the operator
- * `_id` is a MongoDB ObjectId. On approval its hex string will be stored in the
- * user's string `operatorId` field (Phase 4B).
+ * lifecycle via `status`. Better Auth user IDs are exposed as strings;
+ * the operator `_id` is a MongoDB ObjectId. Approval creates an owner
+ * membership. During migration, the user's legacy string `operatorId` field
+ * is also maintained temporarily for endpoints not yet using memberships.
  */
 export interface OperatorDocument {
   _id: ObjectId;

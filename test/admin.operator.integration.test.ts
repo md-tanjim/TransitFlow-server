@@ -381,8 +381,19 @@ test("approval: atomically approves application and promotes applicant", { skip:
 
   const user = await db!.collection("user").findOne({ email: applicant.email });
   assert.ok(user);
+  // Transitional compatibility mirror remains until legacy routes are migrated.
   assert.equal(user.role, "OPERATOR_OWNER");
   assert.equal(user.operatorId, applicationId);
+
+  const membership = await db!.collection("operator_memberships").findOne({
+    userId: new ObjectId!(applicant.userId),
+    operatorId: new ObjectId!(applicationId),
+  });
+  assert.ok(membership, "approval must create the owner membership");
+  assert.equal(membership.role, "OPERATOR_OWNER");
+  assert.equal(membership.status, "ACTIVE");
+  assert.ok(membership.createdAt instanceof Date);
+  assert.ok(membership.updatedAt instanceof Date);
 
   const mine = await http(applicant.client, "GET", "/api/operators/my-application");
   assert.equal(mine.status, 200);
@@ -467,6 +478,12 @@ test("rollback: approval aborts when the applicant cannot be promoted", { skip: 
     $or: [{ _id: new ObjectId!(orphanUserId) }, { _id: orphanUserId }, { id: orphanUserId }],
   });
   assert.equal(orphanUsers, 0);
+
+  const orphanMemberships = await db!.collection("operator_memberships").countDocuments({
+    userId: new ObjectId!(orphanUserId),
+    operatorId,
+  });
+  assert.equal(orphanMemberships, 0, "membership creation must also roll back");
 });
 
 // ---------------------------------------------------------------------------
@@ -495,6 +512,14 @@ test("concurrency: two approvals yield exactly one success", { skip: !RUN }, asy
   assert.ok(user);
   assert.equal(user.role, "OPERATOR_OWNER");
   assert.equal(user.operatorId, applicationId);
+
+  const memberships = await db!.collection("operator_memberships").find({
+    userId: new ObjectId!(applicant.userId),
+    operatorId: new ObjectId!(applicationId),
+  }).toArray();
+  assert.equal(memberships.length, 1, "concurrent approval must create exactly one membership");
+  assert.equal(memberships[0].role, "OPERATOR_OWNER");
+  assert.equal(memberships[0].status, "ACTIVE");
 
   const owners = await db!
     .collection("operators")

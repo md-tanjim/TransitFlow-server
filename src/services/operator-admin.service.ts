@@ -8,6 +8,10 @@ import {
   type OperatorStatus,
   type SerializedOperator,
 } from "../types/operator.js";
+import {
+  OPERATOR_MEMBERSHIPS_COLLECTION,
+  type OperatorMembershipDocument,
+} from "../types/operator-membership.js";
 import { betterAuthUserFilter, isObjectIdString } from "../utils/identifiers.js";
 import { serializeOperator } from "./operator.service.js";
 
@@ -136,16 +140,22 @@ export async function getOperatorApplicationById(id: string): Promise<Serialized
 }
 
 /**
- * Approves a PENDING application and promotes its applicant atomically.
+ * Approves a PENDING application and creates its owner membership atomically.
  *
- * Both writes run in one transaction with majority write concern:
+ * All writes run in one transaction with majority write concern:
  * - `operators`: PENDING -> APPROVED (+ review/owner metadata)
- * - `user`: PASSENGER -> OPERATOR_OWNER (+ operatorId = operator hex id)
+ * - `operator_memberships`: create/reactivate OPERATOR_OWNER membership
+ * - `user`: temporarily keep the legacy role/operatorId mirror so existing
+ *   Phase 4C endpoints continue to work until membership-based authorization
+ *   replaces them in a later migration stage.
  *
- * If the applicant cannot be promoted, the callback throws, the transaction
- * aborts, and the operator remains PENDING. The conditional status filter
- * prevents duplicate approvals (a concurrent change yields a retry or
- * OperatorApplicationNotPendingError).
+ * The membership is the new company-relationship record. The legacy user
+ * fields remain active for current authorization and are maintained as a
+ * compatibility mirror until dependent routes and middleware are migrated.
+ * After that cutover, membership will become the sole source of company roles.
+ *
+ * If any required write cannot complete, the callback throws, the transaction
+ * aborts, and neither the operator approval nor membership is partially saved.
  */
 export async function approveOperatorApplication(
   id: string,
@@ -155,6 +165,9 @@ export async function approveOperatorApplication(
   const database = getDatabase();
   const operators = database.collection<OperatorDocument>(OPERATORS_COLLECTION);
   const users = database.collection<Document>(BETTER_AUTH_USER_COLLECTION);
+  const memberships = database.collection<OperatorMembershipDocument>(
+    OPERATOR_MEMBERSHIPS_COLLECTION,
+  );
 
   const session = getClient().startSession();
   try {
@@ -189,10 +202,20 @@ export async function approveOperatorApplication(
           throw new OperatorApplicationNotPendingError();
         }
 
+        // Better Auth's configured Mongo adapter uses ObjectId-backed user IDs.
+        // A membership requires an ObjectId reference, so fail closed if the
+        // applicant ID does not match that storage contract.
+        if (!isObjectIdString(application.applicantUserId)) {
+          throw new OperatorApplicantNotPromotableError();
+        }
+        const applicantObjectId = new ObjectId(application.applicantUserId);
+
         const userUpdate = await users.updateOne(
           { ...betterAuthUserFilter(application.applicantUserId), role: "PASSENGER" },
           {
             $set: {
+              // Transitional mirror for legacy Phase 4C endpoints. Membership-
+              // based authorization will replace these global fields later.
               role: "OPERATOR_OWNER",
               operatorId: application._id.toHexString(),
               updatedAt: now,
@@ -201,10 +224,55 @@ export async function approveOperatorApplication(
           { session },
         );
 
-        // Exactly one PASSENGER user must be promoted; otherwise abort so the
-        // operator stays PENDING.
         if (userUpdate.matchedCount !== 1) {
           throw new OperatorApplicantNotPromotableError();
+        }
+
+        // Create the company-scoped owner relationship in the SAME transaction.
+        // A removed historical membership can be reactivated; an existing
+        // ACTIVE or SUSPENDED membership cannot be silently upgraded to owner.
+        const existingMembership = await memberships.findOne(
+          { operatorId, userId: applicantObjectId },
+          { session },
+        );
+
+        if (existingMembership && existingMembership.status !== "REMOVED") {
+          throw new OperatorApplicantNotPromotableError();
+        }
+
+        if (existingMembership) {
+          const reactivated = await memberships.updateOne(
+            { _id: existingMembership._id, status: "REMOVED" },
+            {
+              $set: {
+                role: "OPERATOR_OWNER",
+                status: "ACTIVE",
+                updatedAt: now,
+              },
+              $unset: {
+                removedAt: "",
+                suspendedAt: "",
+              },
+            },
+            { session },
+          );
+
+          if (reactivated.matchedCount !== 1) {
+            throw new OperatorApplicantNotPromotableError();
+          }
+        } else {
+          await memberships.insertOne(
+            {
+              _id: new ObjectId(),
+              userId: applicantObjectId,
+              operatorId,
+              role: "OPERATOR_OWNER",
+              status: "ACTIVE",
+              createdAt: now,
+              updatedAt: now,
+            },
+            { session },
+          );
         }
 
         return updatedOperator;
