@@ -46,9 +46,9 @@ export function createApp(auth: Auth) {
 
   app.use("/api/admin/operators", createAdminOperatorRouter(auth));
 
-  app.use("/api/operator/invitations", createOperatorInvitationRouter(auth));
+  app.use("/api/operators/:operatorId/invitations", createOperatorInvitationRouter(auth));
 
-  app.use("/api/operator/staff", createOperatorStaffRouter(auth));
+  app.use("/api/operators/:operatorId/staff", createOperatorStaffRouter(auth));
 
   app.use("/api/invitations", createInvitationRouter(auth));
 

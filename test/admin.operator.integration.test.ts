@@ -25,12 +25,7 @@ const PASSWORD = "TestPassw0rd!123";
 const RUN = process.env.TRANSITFLOW_DB_TESTS === "1";
 const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-type Role =
-  | "PASSENGER"
-  | "OPERATOR_OWNER"
-  | "OPERATOR_MANAGER"
-  | "COUNTER_AGENT"
-  | "PLATFORM_ADMIN";
+type Role = "PASSENGER" | "PLATFORM_ADMIN";
 
 type ObjectIdClass = typeof import("mongodb").ObjectId;
 type MongoClientClass = typeof import("mongodb").MongoClient;
@@ -213,9 +208,9 @@ before(async () => {
 
   admin = await createUser("PLATFORM_ADMIN", "admin");
   passengerRole = await createUser("PASSENGER", "passenger-role");
-  ownerRole = await createUser("OPERATOR_OWNER", "owner-role");
-  managerRole = await createUser("OPERATOR_MANAGER", "manager-role");
-  counterRole = await createUser("COUNTER_AGENT", "counter-role");
+  ownerRole = await createUser("PASSENGER", "owner-role");
+  managerRole = await createUser("PASSENGER", "manager-role");
+  counterRole = await createUser("PASSENGER", "counter-role");
 });
 
 after(async () => {
@@ -359,7 +354,7 @@ test("retrieval: existing, not found, malformed id", { skip: !RUN }, async () =>
 // Approval
 // ---------------------------------------------------------------------------
 
-test("approval: atomically approves application and promotes applicant", { skip: !RUN }, async () => {
+test("approval: atomically approves application and creates owner membership", { skip: !RUN }, async () => {
   const applicant = await createUser("PASSENGER", "approve-applicant");
   const applicationId = await applyForOperator(applicant.client, `REG-APPROVE-${stamp}`);
 
@@ -374,16 +369,16 @@ test("approval: atomically approves application and promotes applicant", { skip:
   const operator = await db!.collection("operators").findOne({ _id: new ObjectId!(applicationId) });
   assert.ok(operator);
   assert.equal(operator.status, "APPROVED");
-  assert.equal(operator.ownerUserId, applicant.userId);
+  assert.equal(operator.ownerUserId, undefined);
   assert.equal(operator.reviewedBy, admin!.userId);
   assert.ok(operator.reviewedAt instanceof Date);
   assert.ok(operator.updatedAt instanceof Date);
 
   const user = await db!.collection("user").findOne({ email: applicant.email });
   assert.ok(user);
-  // Transitional compatibility mirror remains until legacy routes are migrated.
-  assert.equal(user.role, "OPERATOR_OWNER");
-  assert.equal(user.operatorId, applicationId);
+  // Operator approval does not change the global account identity or role.
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId, undefined);
 
   const membership = await db!.collection("operator_memberships").findOne({
     userId: new ObjectId!(applicant.userId),
@@ -464,7 +459,7 @@ test("rollback: approval aborts when the applicant cannot be promoted", { skip: 
     `/api/admin/operators/${operatorId.toHexString()}/approve`,
   );
   assert.equal(response.status, 409);
-  assert.equal(response.json.message, "The applicant cannot be promoted to operator owner");
+  assert.equal(response.json.message, "The applicant account is not eligible to own an operator");
 
   const operator = await db!.collection("operators").findOne({ _id: operatorId });
   assert.ok(operator);
@@ -506,12 +501,12 @@ test("concurrency: two approvals yield exactly one success", { skip: !RUN }, asy
   const operator = await db!.collection("operators").findOne({ _id: new ObjectId!(applicationId) });
   assert.ok(operator);
   assert.equal(operator.status, "APPROVED");
-  assert.equal(operator.ownerUserId, applicant.userId);
+  assert.equal(operator.ownerUserId, undefined);
 
   const user = await db!.collection("user").findOne({ email: applicant.email });
   assert.ok(user);
-  assert.equal(user.role, "OPERATOR_OWNER");
-  assert.equal(user.operatorId, applicationId);
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId, undefined);
 
   const memberships = await db!.collection("operator_memberships").find({
     userId: new ObjectId!(applicant.userId),
@@ -521,9 +516,12 @@ test("concurrency: two approvals yield exactly one success", { skip: !RUN }, asy
   assert.equal(memberships[0].role, "OPERATOR_OWNER");
   assert.equal(memberships[0].status, "ACTIVE");
 
-  const owners = await db!
-    .collection("operators")
-    .countDocuments({ _id: new ObjectId!(applicationId), ownerUserId: applicant.userId });
+  const owners = await db!.collection("operator_memberships").countDocuments({
+    operatorId: new ObjectId!(applicationId),
+    userId: new ObjectId!(applicant.userId),
+    role: "OPERATOR_OWNER",
+    status: "ACTIVE",
+  });
   assert.equal(owners, 1);
 });
 

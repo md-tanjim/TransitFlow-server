@@ -25,8 +25,7 @@ export interface OperatorAddress {
  * The collection both holds the application record and tracks the operator's
  * lifecycle via `status`. Better Auth user IDs are exposed as strings;
  * the operator `_id` is a MongoDB ObjectId. Approval creates an owner
- * membership. During migration, the user's legacy string `operatorId` field
- * is also maintained temporarily for endpoints not yet using memberships.
+ * membership; all company-specific roles and relationships live there.
  */
 export interface OperatorDocument {
   _id: ObjectId;
@@ -41,7 +40,6 @@ export interface OperatorDocument {
   updatedAt: Date;
 
   // Review / lifecycle fields. Never populated at submission time.
-  ownerUserId?: string;
   reviewedBy?: string;
   reviewedAt?: Date;
   rejectionReason?: string;

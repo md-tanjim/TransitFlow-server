@@ -1,9 +1,10 @@
 import type { Auth } from "../config/auth.js";
+import type { OperatorRequestContext } from "../utils/operator-context.js";
 
 /**
  * The session payload produced by Better Auth's `getSession`.
- * Derived from the actual auth instance so the custom `role` / `operatorId`
- * fields stay correctly typed without redefining Better Auth's interfaces.
+ * Derived from the actual auth instance so the global account role stays
+ * correctly typed without redefining Better Auth's interfaces.
  */
 export type AuthSession = Auth["$Infer"]["Session"];
 
@@ -15,6 +16,9 @@ declare global {
        * Optional because public routes never attach it.
        */
       auth?: AuthSession;
+
+      /** Company-scoped membership verified by requireOperatorMembership. */
+      operatorContext?: OperatorRequestContext;
 
       /**
        * Populated by `validateQuery` with the parsed query string.

@@ -78,7 +78,7 @@ test("OperatorApplicantNotPromotableError -> 409", () => {
   assert.equal(state.status, 409);
   assert.deepEqual(state.body, {
     success: false,
-    message: "The applicant cannot be promoted to operator owner",
+    message: "The applicant account is not eligible to own an operator",
   });
 });
 

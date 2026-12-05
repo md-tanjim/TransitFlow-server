@@ -22,12 +22,7 @@ const PASSWORD = "TestPassw0rd!123";
 const RUN = process.env.TRANSITFLOW_DB_TESTS === "1";
 const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-type Role =
-  | "PASSENGER"
-  | "OPERATOR_OWNER"
-  | "OPERATOR_MANAGER"
-  | "COUNTER_AGENT"
-  | "PLATFORM_ADMIN";
+type Role = "PASSENGER" | "PLATFORM_ADMIN";
 
 type ObjectIdClass = typeof import("mongodb").ObjectId;
 type MongoClientClass = typeof import("mongodb").MongoClient;
@@ -115,12 +110,6 @@ async function http(
 // Fixtures
 // ---------------------------------------------------------------------------
 
-function userFilter(userId: string) {
-  if (!ObjectId || !/^[a-fA-F0-9]{24}$/.test(userId)) return { id: userId };
-  const oid = new ObjectId(userId);
-  return { $or: [{ _id: oid }, { _id: oid.toHexString() }, { id: oid.toHexString() }] };
-}
-
 async function verifyEmail(email: string): Promise<void> {
   await db!.collection("user").updateOne({ email }, { $set: { emailVerified: true } });
 }
@@ -164,12 +153,17 @@ async function createApprovedOperator(
     address: { city: "Dhaka", area: "Motijheel" },
     status,
     applicantUserId: ownerUserId,
-    ownerUserId,
     createdAt: now,
     updatedAt: now,
   });
-  await db!.collection("user").updateOne(userFilter(ownerUserId), {
-    $set: { operatorId: id.toHexString() },
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: new ObjectId!(ownerUserId),
+    operatorId: id,
+    role: "OPERATOR_OWNER",
+    status: "ACTIVE",
+    createdAt: now,
+    updatedAt: now,
   });
   return id.toHexString();
 }
@@ -178,8 +172,12 @@ async function createInvite(
   client: Client,
   email: string,
   role: "OPERATOR_MANAGER" | "COUNTER_AGENT" = "COUNTER_AGENT",
+  operatorIdOverride?: string,
 ) {
-  const response = await http(client, "POST", "/api/operator/invitations", {
+  const operatorId =
+    operatorIdOverride ??
+    (client === otherOwner?.client ? otherOperatorId : ownerOperatorId);
+  const response = await http(client, "POST", `/api/operators/${operatorId}/invitations`, {
     body: { email, role },
   });
   assert.equal(response.status, 201, `invite creation failed: ${response.text}`);
@@ -197,9 +195,9 @@ async function acceptance(user: TestUser | null, token: string) {
 /**
  * Seeds a PENDING invitation directly in the database.
  *
- * Needed for acceptance-only scenarios where Stage 2's creation guards would
- * correctly refuse to issue the invitation (e.g. the invitee is already
- * assigned to an operator). The invitation row is the system state under test.
+ * Needed for acceptance-only scenarios where invitation creation guards
+ * correctly refuse to issue the invitation (e.g. the invitee already has an
+ * active membership in the target operator). The invitation row is under test.
  */
 async function seedInvitation(
   email: string,
@@ -301,10 +299,10 @@ before(async () => {
 
   baselineProd = await prodCounts();
 
-  owner = await createUser("OPERATOR_OWNER", "owner");
+  owner = await createUser("PASSENGER", "owner");
   ownerOperatorId = await createApprovedOperator(owner.userId, "Primary");
 
-  otherOwner = await createUser("OPERATOR_OWNER", "other-owner");
+  otherOwner = await createUser("PASSENGER", "other-owner");
   otherOperatorId = await createApprovedOperator(otherOwner.userId, "Secondary");
 });
 
@@ -345,7 +343,7 @@ test("transactions supported (replica set or mongos)", { skip: !RUN }, async () 
 // 1-6. Successful acceptance
 // ---------------------------------------------------------------------------
 
-test("accept: manager invitation promotes user atomically", { skip: !RUN }, async () => {
+test("accept: manager invitation creates company membership without changing global account role", { skip: !RUN }, async () => {
   const { passenger, invitation } = await passengerWithInvitation("accept-manager", "OPERATOR_MANAGER");
 
   const response = await acceptance(passenger, invitation.token);
@@ -355,8 +353,8 @@ test("accept: manager invitation promotes user atomically", { skip: !RUN }, asyn
   assert.equal(response.headers.get("cache-control"), "no-store");
 
   const user = await userDoc(passenger.email);
-  assert.equal(user.role, "OPERATOR_MANAGER");
-  assert.equal(user.operatorId, ownerOperatorId);
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId ?? null, null);
 
   const membership = await db!.collection("operator_memberships").findOne({
     userId: new ObjectId!(passenger.userId),
@@ -371,10 +369,10 @@ test("accept: manager invitation promotes user atomically", { skip: !RUN }, asyn
   assert.ok(doc.acceptedAt instanceof Date);
   assert.equal(doc.acceptedBy, passenger.userId);
 
-  // Existing session reflects the new role on the next request.
+  // The global account session remains unchanged; company role comes from membership.
   const session = await http(passenger.client, "GET", "/api/auth/get-session");
-  assert.equal(session.json?.user?.role, "OPERATOR_MANAGER");
-  assert.equal(session.json?.user?.operatorId, ownerOperatorId);
+  assert.equal(session.json?.user?.role, "PASSENGER");
+  assert.equal(session.json?.user?.operatorId ?? null, null);
 });
 
 test("accept: counter-agent invitation", { skip: !RUN }, async () => {
@@ -385,8 +383,15 @@ test("accept: counter-agent invitation", { skip: !RUN }, async () => {
   assert.equal(response.json.data.role, "COUNTER_AGENT");
 
   const user = await userDoc(passenger.email);
-  assert.equal(user.role, "COUNTER_AGENT");
-  assert.equal(user.operatorId, ownerOperatorId);
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId ?? null, null);
+
+  const membership = await db!.collection("operator_memberships").findOne({
+    userId: new ObjectId!(passenger.userId),
+    operatorId: new ObjectId!(ownerOperatorId),
+  });
+  assert.equal(membership?.role, "COUNTER_AGENT");
+  assert.equal(membership?.status, "ACTIVE");
 });
 
 // ---------------------------------------------------------------------------
@@ -416,8 +421,8 @@ test("registration flow: signup then verify then accept", { skip: !RUN }, async 
   assert.equal(accepted.status, 200, accepted.text);
 
   const user = await userDoc(email);
-  assert.equal(user.role, "OPERATOR_MANAGER");
-  assert.equal(user.operatorId, ownerOperatorId);
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId ?? null, null);
 });
 
 // ---------------------------------------------------------------------------
@@ -463,11 +468,7 @@ test("security: email not verified -> 403 and no writes", { skip: !RUN }, async 
 });
 
 test("multi-company: existing staff member joins another operator without losing the first", { skip: !RUN }, async () => {
-  const staff = await createUser("OPERATOR_MANAGER", "already-assigned", { verified: true });
-  await db!.collection("user").updateOne(
-    { email: staff.email },
-    { $set: { operatorId: otherOperatorId } },
-  );
+  const staff = await createUser("PASSENGER", "already-assigned", { verified: true });
   const otherMembership = {
     _id: new ObjectId!(),
     userId: new ObjectId!(staff.userId),
@@ -486,8 +487,8 @@ test("multi-company: existing staff member joins another operator without losing
   assert.equal(response.json.data.role, "COUNTER_AGENT");
 
   const user = await userDoc(staff.email);
-  assert.equal(user.role, "OPERATOR_MANAGER", "legacy global role must remain compatible");
-  assert.equal(user.operatorId, otherOperatorId, "original company assignment must be preserved");
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId ?? null, null, "company membership must not populate a global operatorId");
 
   const memberships = await db!.collection("operator_memberships").find({
     userId: new ObjectId!(staff.userId),
@@ -504,11 +505,7 @@ test("multi-company: existing staff member joins another operator without losing
 });
 
 test("membership: active target membership is rejected and removed membership is reactivated", { skip: !RUN }, async () => {
-  const alreadyMember = await createUser("OPERATOR_MANAGER", "active-target-member", { verified: true });
-  await db!.collection("user").updateOne(
-    { email: alreadyMember.email },
-    { $set: { operatorId: ownerOperatorId } },
-  );
+  const alreadyMember = await createUser("PASSENGER", "active-target-member", { verified: true });
   await db!.collection("operator_memberships").insertOne({
     _id: new ObjectId!(),
     userId: new ObjectId!(alreadyMember.userId),
@@ -524,11 +521,7 @@ test("membership: active target membership is rejected and removed membership is
   assert.equal(duplicateResponse.status, 409);
   assert.equal((await inviteDoc(duplicateInvitation.id)).status, "PENDING");
 
-  const removedMember = await createUser("OPERATOR_MANAGER", "removed-target-member", { verified: true });
-  await db!.collection("user").updateOne(
-    { email: removedMember.email },
-    { $set: { operatorId: ownerOperatorId } },
-  );
+  const removedMember = await createUser("PASSENGER", "removed-target-member", { verified: true });
   const createdAt = new Date(Date.now() - 86_400_000);
   const removedMembershipId = new ObjectId!();
   await db!.collection("operator_memberships").insertOne({
@@ -571,7 +564,7 @@ test("security: platform administrator cannot join as operator staff", { skip: !
 });
 
 test("security: operator not approved -> 409", { skip: !RUN }, async () => {
-  const suspendedOwner = await createUser("OPERATOR_OWNER", "suspended-owner");
+  const suspendedOwner = await createUser("PASSENGER", "suspended-owner");
   const suspendedOperatorId = await createApprovedOperator(
     suspendedOwner.userId,
     "Suspended",
@@ -582,7 +575,12 @@ test("security: operator not approved -> 409", { skip: !RUN }, async () => {
     .collection("operators")
     .updateOne({ _id: new ObjectId!(suspendedOperatorId) }, { $set: { status: "APPROVED" } });
   const passenger = await createUser("PASSENGER", "suspended-invitee", { verified: true });
-  const invitation = await createInvite(suspendedOwner.client, passenger.email);
+  const invitation = await createInvite(
+    suspendedOwner.client,
+    passenger.email,
+    "COUNTER_AGENT",
+    suspendedOperatorId,
+  );
   await db!
     .collection("operators")
     .updateOne({ _id: new ObjectId!(suspendedOperatorId) }, { $set: { status: "SUSPENDED" } });
@@ -594,7 +592,7 @@ test("security: operator not approved -> 409", { skip: !RUN }, async () => {
 
 test("security: revoked -> 409, already accepted -> 409", { skip: !RUN }, async () => {
   const { passenger, invitation } = await passengerWithInvitation("revoked-accept");
-  await http(owner!.client, "POST", `/api/operator/invitations/${invitation.id}/revoke`);
+  await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations/${invitation.id}/revoke`);
   const revoked = await acceptance(passenger, invitation.token);
   assert.equal(revoked.status, 409);
 
@@ -629,12 +627,12 @@ test("security: expired -> 410 and stored as EXPIRED", { skip: !RUN }, async () 
 // 19. Atomicity / rollback
 // ---------------------------------------------------------------------------
 
-test("atomicity: role change before acceptance rolls back, invitation stays PENDING", { skip: !RUN }, async () => {
+test("account role change to platform admin before acceptance rejects invitation", { skip: !RUN }, async () => {
   const { passenger, invitation } = await passengerWithInvitation("race-role");
-  // Change the user's role after the invitation exists but before acceptance.
+  // A platform administrator account cannot become operator staff via invitation.
   await db!
     .collection("user")
-    .updateOne({ email: passenger.email }, { $set: { role: "OPERATOR_MANAGER" } });
+    .updateOne({ email: passenger.email }, { $set: { role: "PLATFORM_ADMIN" } });
 
   const response = await acceptance(passenger, invitation.token);
   assert.equal(response.status, 409);
@@ -677,7 +675,8 @@ test("concurrency: same token accepted twice -> exactly one success", { skip: !R
   const doc = await inviteDoc(invitation.id);
   assert.equal(doc.status, "ACCEPTED");
   const user = await userDoc(passenger.email);
-  assert.equal(user.operatorId, ownerOperatorId);
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId ?? null, null);
 });
 
 test("concurrency: invitations from two operators create two memberships", { skip: !RUN }, async () => {
@@ -694,8 +693,8 @@ test("concurrency: invitations from two operators create two memberships", { ski
   assert.deepEqual(statuses.sort(), [200, 200], `statuses=${statuses}`);
 
   const user = await userDoc(passenger.email);
-  assert.ok(["OPERATOR_MANAGER", "COUNTER_AGENT"].includes(user.role));
-  assert.ok([ownerOperatorId, otherOperatorId].includes(user.operatorId));
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(user.operatorId ?? null, null);
 
   const memberships = await db!.collection("operator_memberships").find({
     userId: new ObjectId!(passenger.userId),
@@ -719,7 +718,7 @@ test("concurrency: acceptance vs revocation -> one transition wins", { skip: !RU
 
   const [acceptResult, revokeResult] = await Promise.all([
     http(null, "POST", "/api/invitations/accept", { body: { token: invitation.token }, rawCookie: cookie }),
-    http(owner!.client, "POST", `/api/operator/invitations/${invitation.id}/revoke`),
+    http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations/${invitation.id}/revoke`),
   ]);
 
   const acceptWon = acceptResult.status === 200;
@@ -729,14 +728,9 @@ test("concurrency: acceptance vs revocation -> one transition wins", { skip: !RU
   const doc = await inviteDoc(invitation.id);
   const user = await userDoc(passenger.email);
 
-  if (acceptWon) {
-    assert.equal(doc.status, "ACCEPTED");
-    assert.equal(user.operatorId, ownerOperatorId);
-  } else {
-    assert.equal(doc.status, "REVOKED");
-    assert.equal(user.operatorId ?? null, null, "user must not be promoted when revocation wins");
-    assert.equal(user.role, "PASSENGER");
-  }
+  assert.equal(user.operatorId ?? null, null, "invitation acceptance never sets the global operatorId");
+  assert.equal(user.role, "PASSENGER");
+  assert.equal(doc.status, acceptWon ? "ACCEPTED" : "REVOKED");
 });
 
 // ---------------------------------------------------------------------------
@@ -813,59 +807,19 @@ test("regression: 4A apply/my-application, 4B admin, Stage 2 management", { skip
 
   const inviteeEmail = inviteEmail("regression-stage2");
   const created = await createInvite(owner!.client, inviteeEmail, "OPERATOR_MANAGER");
-  const list = await http(owner!.client, "GET", "/api/operator/invitations?status=PENDING&limit=100");
+  const list = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations?status=PENDING&limit=100`);
   assert.equal(list.status, 200);
   assert.ok(list.json.data.items.some((i: any) => i.id === created.id));
 
-  const retrieved = await http(owner!.client, "GET", `/api/operator/invitations/${created.id}`);
+  const retrieved = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations/${created.id}`);
   assert.equal(retrieved.status, 200);
 
-  const revoke = await http(owner!.client, "POST", `/api/operator/invitations/${created.id}/revoke`);
+  const revoke = await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations/${created.id}/revoke`);
   assert.equal(revoke.status, 200);
 
   const meta = await http(null, "GET", `/api/invitations/${created.token}`);
   assert.equal(meta.status, 200);
   assert.equal(meta.json.data.status, "REVOKED");
-});
-
-// ---------------------------------------------------------------------------
-// Part A hardening: unassigned operatorId + expiry race safety
-// ---------------------------------------------------------------------------
-
-test("hardening: empty-string operatorId is not unassigned", { skip: !RUN }, async () => {
-  const passenger = await createUser("PASSENGER", "empty-operatorid", { verified: true });
-  await db!.collection("user").updateOne({ email: passenger.email }, { $set: { operatorId: "" } });
-  const invitation = await seedInvitation(passenger.email);
-
-  const response = await acceptance(passenger, invitation.token);
-  assert.equal(response.status, 409);
-
-  const doc = await inviteDoc(invitation.id);
-  assert.equal(doc.status, "PENDING");
-  const user = await userDoc(passenger.email);
-  assert.equal(user.operatorId, "", "empty operatorId must be left untouched");
-  assert.equal(user.role, "PASSENGER");
-});
-
-test("hardening: absent and null operatorId are unassigned", { skip: !RUN }, async () => {
-  // Absent: betterAuthUserFilter's `$or` plus `$exists:false` branch.
-  const absent = await createUser("PASSENGER", "absent-operatorid", { verified: true });
-  const absentInvite = await seedInvitation(absent.email);
-  const absentResponse = await acceptance(absent, absentInvite.token);
-  assert.equal(absentResponse.status, 200, absentResponse.text);
-  const absentUser = await userDoc(absent.email);
-  assert.equal(absentUser.role, "COUNTER_AGENT");
-  assert.equal(absentUser.operatorId, ownerOperatorId);
-
-  // Explicit null.
-  const nulled = await createUser("PASSENGER", "null-operatorid", { verified: true });
-  await db!.collection("user").updateOne({ email: nulled.email }, { $set: { operatorId: null } });
-  const nullInvite = await seedInvitation(nulled.email);
-  const nullResponse = await acceptance(nulled, nullInvite.token);
-  assert.equal(nullResponse.status, 200, nullResponse.text);
-  const nullUser = await userDoc(nulled.email);
-  assert.equal(nullUser.role, "COUNTER_AGENT");
-  assert.equal(nullUser.operatorId, ownerOperatorId);
 });
 
 test("hardening: expiry write cannot overwrite REVOKED or ACCEPTED", { skip: !RUN }, async () => {

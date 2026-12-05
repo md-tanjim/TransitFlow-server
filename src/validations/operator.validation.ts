@@ -4,8 +4,8 @@ import { z } from "zod";
  * Validation for public operator application submission.
  *
  * Objects are strict so protected/server-managed fields (applicantUserId,
- * status, _id, createdAt, ownerUserId, reviewedBy, reviewedAt, rejectionReason,
- * updatedAt) are rejected rather than silently ignored.
+ * status, _id, createdAt, reviewedBy, reviewedAt, rejectionReason, updatedAt)
+ * are rejected rather than silently ignored.
  */
 export const registerOperatorSchema = z
   .object({

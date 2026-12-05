@@ -160,7 +160,7 @@ test("isObjectIdString accepts only strict 24-hex strings", () => {
   assert.equal(isObjectIdString(null), false);
 });
 
-test("betterAuthUserFilter covers ObjectId and legacy string ids", () => {
+test("betterAuthUserFilter covers ObjectId and string user ids", () => {
   const filter = betterAuthUserFilter("507f1f77bcf86cd799439011") as {
     $or: Array<Record<string, unknown>>;
   };
@@ -170,8 +170,8 @@ test("betterAuthUserFilter covers ObjectId and legacy string ids", () => {
   assert.ok(filter.$or.some((c) => c._id === "507f1f77bcf86cd799439011"));
   assert.ok(filter.$or.some((c) => c.id === "507f1f77bcf86cd799439011"));
 
-  const legacy = betterAuthUserFilter("legacy-user-id") as {
+  const stringId = betterAuthUserFilter("string-user-id") as {
     $or: Array<Record<string, unknown>>;
   };
-  assert.deepEqual(legacy.$or, [{ _id: "legacy-user-id" }, { id: "legacy-user-id" }]);
+  assert.deepEqual(stringId.$or, [{ _id: "string-user-id" }, { id: "string-user-id" }]);
 });

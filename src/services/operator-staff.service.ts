@@ -1,24 +1,18 @@
 import { ObjectId } from "mongodb";
 import type { Document, Filter } from "mongodb";
 
-import type { UserRole } from "../config/auth.js";
 import { getDatabase } from "../config/db.js";
 import { OPERATORS_COLLECTION, type OperatorDocument } from "../types/operator.js";
+import {
+  OPERATOR_MEMBERSHIPS_COLLECTION,
+  type OperatorMembershipDocument,
+  type OperatorMembershipRole,
+} from "../types/operator-membership.js";
 import { OPERATOR_INVITATION_ROLES } from "../types/operator-invitation.js";
 import { betterAuthUserFilter, isObjectIdString } from "../utils/identifiers.js";
 
 const BETTER_AUTH_USER_COLLECTION = "user";
-
-/**
- * Staff roles an owner may view and remove. Reuses the invitation role set so
- * staff membership and invitations can never drift apart. Note there is no
- * hierarchy: `OPERATOR_OWNER` is never part of this list.
- */
-const STAFF_ROLES: readonly string[] = [...OPERATOR_INVITATION_ROLES];
-
-// ---------------------------------------------------------------------------
-// Domain errors (HTTP mapping is the controller's responsibility)
-// ---------------------------------------------------------------------------
+const STAFF_ROLES: readonly OperatorMembershipRole[] = [...OPERATOR_INVITATION_ROLES];
 
 export class OperatorStaffOperatorNotFoundError extends Error {
   constructor(message = "Operator not found") {
@@ -26,42 +20,36 @@ export class OperatorStaffOperatorNotFoundError extends Error {
     this.name = "OperatorStaffOperatorNotFoundError";
   }
 }
-
 export class OperatorStaffOwnerMismatchError extends Error {
   constructor(message = "You do not have access to this operator") {
     super(message);
     this.name = "OperatorStaffOwnerMismatchError";
   }
 }
-
 export class OperatorStaffMemberNotFoundError extends Error {
   constructor(message = "Staff member not found") {
     super(message);
     this.name = "OperatorStaffMemberNotFoundError";
   }
 }
-
 export class OperatorStaffOwnerRemovalError extends Error {
   constructor(message = "The operator owner cannot be removed") {
     super(message);
     this.name = "OperatorStaffOwnerRemovalError";
   }
 }
-
 export class OperatorStaffNotRemovableError extends Error {
   constructor(message = "This account is not an eligible staff member") {
     super(message);
     this.name = "OperatorStaffNotRemovableError";
   }
 }
-
 export class OperatorStaffRemovalConflictError extends Error {
   constructor(message = "The staff member could not be removed") {
     super(message);
     this.name = "OperatorStaffRemovalConflictError";
   }
 }
-
 export class InvalidStaffUserIdError extends Error {
   constructor(message = "Invalid staff user id") {
     super(message);
@@ -69,16 +57,11 @@ export class InvalidStaffUserIdError extends Error {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-/** Deliberately minimal: no password hashes, accounts, sessions or tokens. */
 export interface OperatorStaffMember {
   id: string;
   name: string;
   email: string;
-  role: UserRole;
+  role: OperatorMembershipRole;
   createdAt: string;
 }
 
@@ -98,14 +81,15 @@ export interface RemovedOperatorStaffMember {
   id: string;
   name: string;
   email: string;
-  role: UserRole;
-  previousRole: UserRole;
-  operatorId: string | null;
+  role: OperatorMembershipRole;
+  status: "REMOVED";
+  removedAt: string;
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+export interface ListOperatorStaffParams {
+  page: number;
+  limit: number;
+}
 
 function stringField(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -121,56 +105,97 @@ function dateField(value: unknown): string {
   return value instanceof Date ? value.toISOString() : "";
 }
 
-/**
- * Projects a raw Better Auth user document onto the public staff DTO.
- * Only the five allowed fields are copied — everything else (credentials,
- * accounts, sessions, verification tokens) stays out of the response.
- */
-function serializeStaffMember(document: Document): OperatorStaffMember {
+function serializeStaffMember(
+  document: Document,
+  membership: OperatorMembershipDocument,
+): OperatorStaffMember {
   return {
     id: documentIdHex(document),
     name: stringField(document.name),
     email: stringField(document.email),
-    role: stringField(document.role) as UserRole,
-    createdAt: dateField(document.createdAt),
+    role: membership.role,
+    createdAt: dateField(membership.createdAt),
   };
 }
 
-// ---------------------------------------------------------------------------
-// Operations
-// ---------------------------------------------------------------------------
+/**
+ * Confirms this actor is an ACTIVE owner of the requested operator.
+ * No global user role or company pointer is used for authorization.
+ * A suspended operator can still be offboarded.
+ */
+async function resolveOwnedOperatorAsync(
+  operatorId: string,
+  actorUserId: string,
+): Promise<OperatorDocument> {
+  if (!isObjectIdString(operatorId)) {
+    throw new OperatorStaffOperatorNotFoundError();
+  }
+  if (!isObjectIdString(actorUserId)) {
+    throw new OperatorStaffOwnerMismatchError();
+  }
 
-export interface ListOperatorStaffParams {
-  page: number;
-  limit: number;
+  const database = getDatabase();
+  const operator = await database
+    .collection<OperatorDocument>(OPERATORS_COLLECTION)
+    .findOne({ _id: new ObjectId(operatorId) });
+
+  if (!operator) throw new OperatorStaffOperatorNotFoundError();
+
+  const membership = await database
+    .collection<OperatorMembershipDocument>(OPERATOR_MEMBERSHIPS_COLLECTION)
+    .findOne({
+      operatorId: operator._id,
+      userId: new ObjectId(actorUserId),
+      role: "OPERATOR_OWNER",
+      status: "ACTIVE",
+    });
+
+  if (!membership) throw new OperatorStaffOwnerMismatchError();
+  return operator;
 }
 
-/** Paginated, newest-first staff listing scoped to the owner's operator. */
+/** Paginated staff listing based on ACTIVE company memberships. */
 export async function listOperatorStaff(
-  ownerUserId: string,
+  actorUserId: string,
   operatorId: string,
   params: ListOperatorStaffParams,
 ): Promise<ListOperatorStaffResult> {
-  const operator = await resolveOwnedOperatorAsync(operatorId, ownerUserId);
-
+  const operator = await resolveOwnedOperatorAsync(operatorId, actorUserId);
+  const memberships = getDatabase().collection<OperatorMembershipDocument>(
+    OPERATOR_MEMBERSHIPS_COLLECTION,
+  );
   const users = getDatabase().collection<Document>(BETTER_AUTH_USER_COLLECTION);
-  const filter: Filter<Document> = {
-    operatorId: operator._id.toHexString(),
-    role: { $in: STAFF_ROLES },
+  const filter: Filter<OperatorMembershipDocument> = {
+    operatorId: operator._id,
+    status: "ACTIVE",
+    role: { $in: [...STAFF_ROLES] },
   };
 
-  const [documents, total] = await Promise.all([
-    users
+  const [membershipDocs, total] = await Promise.all([
+    memberships
       .find(filter)
       .sort({ createdAt: -1, _id: -1 })
       .skip((params.page - 1) * params.limit)
       .limit(params.limit)
       .toArray(),
-    users.countDocuments(filter),
+    memberships.countDocuments(filter),
   ]);
 
+  const userIds = membershipDocs.map((membership) => membership.userId);
+  const userDocs = userIds.length > 0
+    ? await users.find({ _id: { $in: userIds } }).toArray()
+    : [];
+  const usersById = new Map(
+    userDocs.map((user) => [documentIdHex(user), user]),
+  );
+
+  const items = membershipDocs.flatMap((membership) => {
+    const user = usersById.get(membership.userId.toHexString());
+    return user ? [serializeStaffMember(user, membership)] : [];
+  });
+
   return {
-    items: documents.map(serializeStaffMember),
+    items,
     pagination: {
       page: params.page,
       limit: params.limit,
@@ -181,97 +206,76 @@ export async function listOperatorStaff(
 }
 
 /**
- * Resolves the operator referenced by the session and asserts ownership.
- *
- * There is deliberately no `status` check: an owner must still be able to list
- * and remove staff for a suspended operator so administrative offboarding is
- * possible. The operator must exist and its `ownerUserId` must match.
- */
-async function resolveOwnedOperatorAsync(
-  operatorId: string,
-  ownerUserId: string,
-): Promise<OperatorDocument> {
-  if (!isObjectIdString(operatorId)) {
-    throw new OperatorStaffOperatorNotFoundError();
-  }
-
-  const operator = await getDatabase()
-    .collection<OperatorDocument>(OPERATORS_COLLECTION)
-    .findOne({ _id: new ObjectId(operatorId) });
-
-  if (!operator) {
-    throw new OperatorStaffOperatorNotFoundError();
-  }
-  if (operator.ownerUserId !== ownerUserId) {
-    throw new OperatorStaffOwnerMismatchError();
-  }
-  return operator;
-}
-
-/**
- * Removes a staff member from the owner's operator.
- *
- * The Better Auth account is not deleted: the role is reset to PASSENGER and
- * `operatorId` is unset, so the person keeps their account, bookings and any
- * other records. The conditional filter guarantees only one concurrent removal
- * can succeed, and the owner is protected from removal.
+ * Removes only this company relationship. The global Better Auth user, its
+ * account role, other company memberships, credentials and sessions are intact.
  */
 export async function removeOperatorStaff(
-  ownerUserId: string,
+  actorUserId: string,
   operatorId: string,
   staffUserId: string,
 ): Promise<RemovedOperatorStaffMember> {
-  const operator = await resolveOwnedOperatorAsync(operatorId, ownerUserId);
+  const operator = await resolveOwnedOperatorAsync(operatorId, actorUserId);
 
   if (!isObjectIdString(staffUserId)) {
     throw new InvalidStaffUserIdError();
   }
 
-  const users = getDatabase().collection<Document>(BETTER_AUTH_USER_COLLECTION);
-  const operatorIdHex = operator._id.toHexString();
+  const database = getDatabase();
+  const memberships = database.collection<OperatorMembershipDocument>(
+    OPERATOR_MEMBERSHIPS_COLLECTION,
+  );
+  const users = database.collection<Document>(BETTER_AUTH_USER_COLLECTION);
+  const parsedUserId = new ObjectId(staffUserId);
 
-  // Scoped by both the user id and the operator id so staff belonging to
-  // another operator are reported as not found (no existence disclosure).
-  const target = await users.findOne({
-    ...betterAuthUserFilter(staffUserId),
-    operatorId: operatorIdHex,
+  const targetMembership = await memberships.findOne({
+    operatorId: operator._id,
+    userId: parsedUserId,
   });
-  if (!target) {
+
+  if (!targetMembership || targetMembership.status === "REMOVED") {
     throw new OperatorStaffMemberNotFoundError();
   }
-
-  const currentRole = stringField(target.role);
-  if (currentRole === "OPERATOR_OWNER") {
+  if (targetMembership.role === "OPERATOR_OWNER") {
     throw new OperatorStaffOwnerRemovalError();
   }
-  if (!STAFF_ROLES.includes(currentRole)) {
+  if (!STAFF_ROLES.includes(targetMembership.role)) {
     throw new OperatorStaffNotRemovableError();
   }
 
+  const targetUser = await users.findOne(betterAuthUserFilter(staffUserId));
+  if (!targetUser) {
+    throw new OperatorStaffMemberNotFoundError();
+  }
+
   const now = new Date();
-  const removal = await users.updateOne(
+  const removal = await memberships.updateOne(
     {
-      ...betterAuthUserFilter(staffUserId),
-      operatorId: operatorIdHex,
-      role: { $in: STAFF_ROLES },
+      _id: targetMembership._id,
+      operatorId: operator._id,
+      userId: parsedUserId,
+      status: { $in: ["ACTIVE", "SUSPENDED"] },
+      role: { $in: [...STAFF_ROLES] },
     },
     {
-      $set: { role: "PASSENGER", updatedAt: now },
-      $unset: { operatorId: "" },
+      $set: {
+        status: "REMOVED",
+        removedAt: now,
+        updatedAt: now,
+      },
+      $unset: { suspendedAt: "" },
     },
   );
 
   if (removal.matchedCount !== 1) {
-    // A concurrent removal already completed — never report a double transition.
     throw new OperatorStaffRemovalConflictError();
   }
 
   return {
-    id: documentIdHex(target),
-    name: stringField(target.name),
-    email: stringField(target.email),
-    role: "PASSENGER",
-    previousRole: currentRole as UserRole,
-    operatorId: null,
+    id: documentIdHex(targetUser),
+    name: stringField(targetUser.name),
+    email: stringField(targetUser.email),
+    role: targetMembership.role,
+    status: "REMOVED",
+    removedAt: now.toISOString(),
   };
 }

@@ -11,7 +11,7 @@ import {
   OperatorStaffRemovalConflictError,
   removeOperatorStaff as removeOperatorStaffService,
 } from "../services/operator-staff.service.js";
-import { getOwnerContext } from "../utils/owner-context.js";
+import { getOperatorContext } from "../utils/operator-context.js";
 import type { ListOperatorStaffQuery } from "../validations/operator-staff.validation.js";
 
 /** Maps staff domain errors to HTTP responses; forwards everything else. */
@@ -26,8 +26,6 @@ export function handleStaffError(error: unknown, res: Response, next: NextFuncti
     return;
   }
 
-  // 404 for unknown operators and for staff belonging to another operator —
-  // never disclose that another operator's user exists.
   if (
     error instanceof OperatorStaffOperatorNotFoundError ||
     error instanceof OperatorStaffMemberNotFoundError
@@ -36,7 +34,6 @@ export function handleStaffError(error: unknown, res: Response, next: NextFuncti
     return;
   }
 
-  // Owner removal / ineligible role / concurrent removal all mean "cannot".
   if (
     error instanceof OperatorStaffOwnerRemovalError ||
     error instanceof OperatorStaffNotRemovableError ||
@@ -49,18 +46,18 @@ export function handleStaffError(error: unknown, res: Response, next: NextFuncti
   next(error);
 }
 
-/** GET /api/operator/staff */
+/** GET /api/operators/:operatorId/staff */
 export async function listOperatorStaff(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    const context = getOwnerContext(req, res);
+    const context = getOperatorContext(req, res);
     if (!context) return;
 
     const query = req.validatedQuery as ListOperatorStaffQuery;
-    const result = await listOperatorStaffService(context.ownerUserId, context.operatorId, query);
+    const result = await listOperatorStaffService(context.userId, context.operatorId, query);
 
     res.status(200).json({ success: true, data: result });
   } catch (error) {
@@ -68,26 +65,26 @@ export async function listOperatorStaff(
   }
 }
 
-/** DELETE /api/operator/staff/:userId */
+/** DELETE /api/operators/:operatorId/staff/:userId */
 export async function removeOperatorStaff(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    const context = getOwnerContext(req, res);
+    const context = getOperatorContext(req, res);
     if (!context) return;
 
     const { userId } = req.validatedParams as { userId: string };
     const removed = await removeOperatorStaffService(
-      context.ownerUserId,
+      context.userId,
       context.operatorId,
       userId,
     );
 
     res.status(200).json({
       success: true,
-      message: "Staff member removed",
+      message: "Staff membership removed",
       data: removed,
     });
   } catch (error) {

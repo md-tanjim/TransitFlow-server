@@ -48,7 +48,7 @@ export class OperatorApplicationNotPendingError extends Error {
 }
 
 export class OperatorApplicantNotPromotableError extends Error {
-  constructor(message = "The applicant cannot be promoted to operator owner") {
+  constructor(message = "The applicant account is not eligible to own an operator") {
     super(message);
     this.name = "OperatorApplicantNotPromotableError";
   }
@@ -142,20 +142,11 @@ export async function getOperatorApplicationById(id: string): Promise<Serialized
 /**
  * Approves a PENDING application and creates its owner membership atomically.
  *
- * All writes run in one transaction with majority write concern:
- * - `operators`: PENDING -> APPROVED (+ review/owner metadata)
- * - `operator_memberships`: create/reactivate OPERATOR_OWNER membership
- * - `user`: temporarily keep the legacy role/operatorId mirror so existing
- *   Phase 4C endpoints continue to work until membership-based authorization
- *   replaces them in a later migration stage.
+ * The applicant remains a global PASSENGER. Only the operator_memberships
+ * record grants OPERATOR_OWNER permissions for the newly approved company.
  *
- * The membership is the new company-relationship record. The legacy user
- * fields remain active for current authorization and are maintained as a
- * compatibility mirror until dependent routes and middleware are migrated.
- * After that cutover, membership will become the sole source of company roles.
- *
- * If any required write cannot complete, the callback throws, the transaction
- * aborts, and neither the operator approval nor membership is partially saved.
+ * Operator approval and membership creation run in one transaction so neither
+ * can be partially committed.
  */
 export async function approveOperatorApplication(
   id: string,
@@ -189,7 +180,6 @@ export async function approveOperatorApplication(
           {
             $set: {
               status: "APPROVED",
-              ownerUserId: application.applicantUserId,
               reviewedBy: adminUserId,
               reviewedAt: now,
               updatedAt: now,
@@ -210,21 +200,12 @@ export async function approveOperatorApplication(
         }
         const applicantObjectId = new ObjectId(application.applicantUserId);
 
-        const userUpdate = await users.updateOne(
-          { ...betterAuthUserFilter(application.applicantUserId), role: "PASSENGER" },
-          {
-            $set: {
-              // Transitional mirror for legacy Phase 4C endpoints. Membership-
-              // based authorization will replace these global fields later.
-              role: "OPERATOR_OWNER",
-              operatorId: application._id.toHexString(),
-              updatedAt: now,
-            },
-          },
+        const applicant = await users.findOne(
+          betterAuthUserFilter(application.applicantUserId),
           { session },
         );
 
-        if (userUpdate.matchedCount !== 1) {
+        if (!applicant || applicant.role !== "PASSENGER") {
           throw new OperatorApplicantNotPromotableError();
         }
 

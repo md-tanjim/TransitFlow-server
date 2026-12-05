@@ -4,13 +4,8 @@ import { betterAuth } from "better-auth";
 import { getClient, getDatabase } from "./db.js";
 import { getEnv } from "./env.js";
 
-const USER_ROLES = [
-  "PASSENGER",
-  "OPERATOR_OWNER",
-  "OPERATOR_MANAGER",
-  "COUNTER_AGENT",
-  "PLATFORM_ADMIN",
-] as const;
+/** Roles belong to the global account, not an operator membership. */
+const USER_ROLES = ["PASSENGER", "PLATFORM_ADMIN"] as const;
 
 export type UserRole = (typeof USER_ROLES)[number];
 
@@ -47,13 +42,7 @@ export function createAuth() {
           type: [...USER_ROLES],
           required: true,
           defaultValue: DEFAULT_USER_ROLE,
-          // Prevents clients from setting the role during signup/update.
-          input: false,
-          returned: true,
-        },
-        operatorId: {
-          type: "string",
-          required: false,
+          // Prevents clients from setting the global account role.
           input: false,
           returned: true,
         },

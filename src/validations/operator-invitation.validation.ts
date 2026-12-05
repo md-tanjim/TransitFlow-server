@@ -14,7 +14,7 @@ import { OBJECT_ID_PATTERN } from "../utils/identifiers.js";
  * than silently ignored.
  */
 
-/** POST /api/operator/invitations — create an invitation. */
+/** POST /api/operators/:operatorId/invitations — create an invitation. */
 export const createOperatorInvitationSchema = z
   .object({
     email: z.string().trim().toLowerCase().email().max(254),
@@ -26,7 +26,7 @@ export type CreateOperatorInvitationInput = z.infer<
   typeof createOperatorInvitationSchema
 >;
 
-/** GET /api/operator/invitations — pagination + status filter. */
+/** GET /api/operators/:operatorId/invitations — pagination + status filter. */
 export const listOperatorInvitationsQuerySchema = z
   .object({
     status: z.enum(OPERATOR_INVITATION_STATUSES).optional(),

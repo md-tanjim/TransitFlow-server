@@ -6,23 +6,33 @@ import {
   removeOperatorStaff,
 } from "../controllers/operator-staff.controller.js";
 import { requireAuth } from "../middlewares/auth.middleware.js";
-import { allowRoles } from "../middlewares/role.middleware.js";
+import { requireOperatorMembership } from "../middlewares/operator-membership.middleware.js";
 import { validateParams, validateQuery } from "../middlewares/validate.middleware.js";
-import { staffUserIdParamsSchema } from "../validations/operator-invitation.validation.js";
+import {
+  operatorIdParamsSchema,
+  operatorStaffParamsSchema,
+} from "../validations/operator-membership.validation.js";
 import { listOperatorStaffQuerySchema } from "../validations/operator-staff.validation.js";
 
 export function createOperatorStaffRouter(auth: Auth): Router {
-  const router = Router();
+  const router = Router({ mergeParams: true });
 
-  // Only operator owners manage their staff; operator scope is read from the
-  // session inside the controller, never from request parameters.
-  router.use(requireAuth(auth), allowRoles("OPERATOR_OWNER"));
+  // The owner role is resolved from this user's ACTIVE membership in this URL's operator.
+  router.use(
+    requireAuth(auth),
+    requireOperatorMembership("OPERATOR_OWNER"),
+  );
 
-  router.get("/", validateQuery(listOperatorStaffQuerySchema), listOperatorStaff);
+  router.get(
+    "/",
+    validateParams(operatorIdParamsSchema),
+    validateQuery(listOperatorStaffQuerySchema),
+    listOperatorStaff,
+  );
 
   router.delete(
     "/:userId",
-    validateParams(staffUserIdParamsSchema),
+    validateParams(operatorStaffParamsSchema),
     removeOperatorStaff,
   );
 

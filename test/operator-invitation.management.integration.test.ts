@@ -23,12 +23,7 @@ const PASSWORD = "TestPassw0rd!123";
 const RUN = process.env.TRANSITFLOW_DB_TESTS === "1";
 const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-type Role =
-  | "PASSENGER"
-  | "OPERATOR_OWNER"
-  | "OPERATOR_MANAGER"
-  | "COUNTER_AGENT"
-  | "PLATFORM_ADMIN";
+type Role = "PASSENGER" | "PLATFORM_ADMIN";
 
 type ObjectIdClass = typeof import("mongodb").ObjectId;
 type MongoClientClass = typeof import("mongodb").MongoClient;
@@ -148,15 +143,18 @@ async function createApprovedOperator(
     address: { city: "Dhaka", area: "Motijheel" },
     status,
     applicantUserId: ownerUserId,
-    ownerUserId,
     createdAt: now,
     updatedAt: now,
   });
-  // Give the owner the operatorId that Better Auth sessions expose.
-  await db!.collection("user").updateOne(
-    { $or: [{ _id: new ObjectId!(ownerUserId) }, { _id: ownerUserId }, { id: ownerUserId }] },
-    { $set: { operatorId: id.toHexString() } },
-  );
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: new ObjectId!(ownerUserId),
+    operatorId: id,
+    role: "OPERATOR_OWNER",
+    status: "ACTIVE",
+    createdAt: now,
+    updatedAt: now,
+  });
   return id.toHexString();
 }
 
@@ -164,8 +162,12 @@ async function createInvite(
   client: Client,
   email: string,
   role: "OPERATOR_MANAGER" | "COUNTER_AGENT" = "COUNTER_AGENT",
+  operatorIdOverride?: string,
 ) {
-  return http(client, "POST", "/api/operator/invitations", { body: { email, role } });
+  const operatorId =
+    operatorIdOverride ??
+    (client === otherOwner?.client ? otherOperatorId : ownerOperatorId);
+  return http(client, "POST", `/api/operators/${operatorId}/invitations`, { body: { email, role } });
 }
 
 function inviteEmail(label: string): string {
@@ -237,10 +239,10 @@ before(async () => {
 
   baselineProd = await prodCounts();
 
-  owner = await createUser("OPERATOR_OWNER", "owner");
+  owner = await createUser("PASSENGER", "owner");
   ownerOperatorId = await createApprovedOperator(owner.userId, "Primary");
 
-  otherOwner = await createUser("OPERATOR_OWNER", "other-owner");
+  otherOwner = await createUser("PASSENGER", "other-owner");
   otherOperatorId = await createApprovedOperator(otherOwner.userId, "Secondary");
 });
 
@@ -273,25 +275,25 @@ after(async () => {
 // ---------------------------------------------------------------------------
 
 test("authorization: 401 unauthenticated, 403 non-owner, owner allowed", { skip: !RUN }, async () => {
-  const anon = await http(null, "GET", "/api/operator/invitations");
+  const anon = await http(null, "GET", `/api/operators/${ownerOperatorId}/invitations`);
   assert.equal(anon.status, 401);
 
   const passenger = await createUser("PASSENGER", "authz-passenger");
-  const manager = await createUser("OPERATOR_MANAGER", "authz-manager");
-  const counterAgent = await createUser("COUNTER_AGENT", "authz-counter");
+  const managerWithoutMembership = await createUser("PASSENGER", "authz-no-membership-a");
+  const counterWithoutMembership = await createUser("PASSENGER", "authz-no-membership-b");
   const admin = await createUser("PLATFORM_ADMIN", "authz-admin");
 
   for (const [label, user] of [
     ["PASSENGER", passenger],
-    ["OPERATOR_MANAGER", manager],
-    ["COUNTER_AGENT", counterAgent],
+    ["PASSENGER_WITHOUT_MEMBERSHIP", managerWithoutMembership],
+    ["PASSENGER_WITHOUT_MEMBERSHIP", counterWithoutMembership],
     ["PLATFORM_ADMIN", admin],
   ] as const) {
-    const response = await http(user.client, "GET", "/api/operator/invitations");
+    const response = await http(user.client, "GET", `/api/operators/${ownerOperatorId}/invitations`);
     assert.equal(response.status, 403, `${label} must be forbidden`);
   }
 
-  const allowed = await http(owner!.client, "GET", "/api/operator/invitations");
+  const allowed = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations`);
   assert.equal(allowed.status, 200);
 });
 
@@ -325,7 +327,7 @@ test("create: both allowed roles, token returned once, hash stored", { skip: !RU
 
 test("create: rejects privileged roles at validation", { skip: !RUN }, async () => {
   for (const role of ["OPERATOR_OWNER", "PASSENGER", "PLATFORM_ADMIN"]) {
-    const response = await http(owner!.client, "POST", "/api/operator/invitations", {
+    const response = await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations`, {
       body: { email: inviteEmail("bad-role"), role },
     });
     assert.equal(response.status, 400);
@@ -339,29 +341,25 @@ test("create: rejects self-invitation", { skip: !RUN }, async () => {
 });
 
 test("create: allows an existing member of another operator to be invited", { skip: !RUN }, async () => {
-  const existingUserId = new ObjectId!(otherOwner!.userId);
+  const existingMember = await createUser("PASSENGER", "member-of-secondary");
   await db!.collection("operator_memberships").insertOne({
     _id: new ObjectId!(),
-    userId: existingUserId,
+    userId: new ObjectId!(existingMember.userId),
     operatorId: new ObjectId!(otherOperatorId),
-    role: "OPERATOR_OWNER",
+    role: "COUNTER_AGENT",
     status: "ACTIVE",
     createdAt: new Date(),
     updatedAt: new Date(),
   });
 
-  const response = await createInvite(owner!.client, otherOwner!.email, "OPERATOR_MANAGER");
+  const response = await createInvite(owner!.client, existingMember.email, "OPERATOR_MANAGER");
   assert.equal(response.status, 201, response.text);
   assert.equal(response.json.data.operatorId, ownerOperatorId);
   assert.equal(response.json.data.role, "OPERATOR_MANAGER");
 });
 
 test("create: rejects a user who already has an active membership in the target operator", { skip: !RUN }, async () => {
-  const staff = await createUser("OPERATOR_MANAGER", "already-target-member");
-  await db!.collection("user").updateOne(
-    { email: staff.email },
-    { $set: { operatorId: otherOperatorId } },
-  );
+  const staff = await createUser("PASSENGER", "already-target-member");
   await db!.collection("operator_memberships").insertOne({
     _id: new ObjectId!(),
     userId: new ObjectId!(staff.userId),
@@ -385,7 +383,7 @@ test("create: rejects existing user with incompatible role", { skip: !RUN }, asy
 
 test("create: normalizes upper-case email", { skip: !RUN }, async () => {
   const email = inviteEmail("case");
-  const response = await http(owner!.client, "POST", "/api/operator/invitations", {
+  const response = await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations`, {
     body: { email: email.toUpperCase(), role: "COUNTER_AGENT" },
   });
   assert.equal(response.status, 201);
@@ -396,38 +394,41 @@ test("create: normalizes upper-case email", { skip: !RUN }, async () => {
 // 3-4. Operator scoping / status
 // ---------------------------------------------------------------------------
 
-test("create: suspended operator conflicts, nonexistent operator 404", { skip: !RUN }, async () => {
-  const suspendedOwner = await createUser("OPERATOR_OWNER", "suspended-owner");
-  await createApprovedOperator(suspendedOwner.userId, "Suspended", "SUSPENDED");
+test("create: suspended operator conflicts, account without membership is forbidden", { skip: !RUN }, async () => {
+  const suspendedOwner = await createUser("PASSENGER", "suspended-owner");
+  const suspendedOperatorId = await createApprovedOperator(
+    suspendedOwner.userId,
+    "Suspended",
+    "SUSPENDED",
+  );
 
-  const suspended = await createInvite(suspendedOwner.client, inviteEmail("susp"));
+  const suspended = await createInvite(
+    suspendedOwner.client,
+    inviteEmail("susp"),
+    "COUNTER_AGENT",
+    suspendedOperatorId,
+  );
   assert.equal(suspended.status, 409);
 
-  // A real session whose operatorId points at a nonexistent operator.
-  const ghostOwner = await createUser("OPERATOR_OWNER", "ghost-owner");
-  await db!
-    .collection("user")
-    .updateOne(
-      { email: ghostOwner.email },
-      { $set: { operatorId: new ObjectId!().toHexString() } },
-    );
-  const ghost = await createInvite(ghostOwner.client, inviteEmail("ghost"));
-  assert.equal(ghost.status, 404);
+  // A global owner role without an ACTIVE membership grants no company access.
+  const ghostOwner = await createUser("PASSENGER", "ghost-owner");
+  const ghost = await http(
+    ghostOwner.client,
+    "POST",
+    `/api/operators/${ownerOperatorId}/invitations`,
+    { body: { email: inviteEmail("ghost"), role: "COUNTER_AGENT" } },
+  );
+  assert.equal(ghost.status, 403);
 });
 
-test("owner/operator mismatch: operator owned by someone else is rejected", { skip: !RUN }, async () => {
-  // Point the primary owner's session at the other operator, which they do not own.
-  await db!
-    .collection("user")
-    .updateOne({ email: owner!.email }, { $set: { operatorId: otherOperatorId } });
-
-  const response = await createInvite(owner!.client, inviteEmail("mismatch"));
+test("company authorization: owner of one operator cannot manage another operator", { skip: !RUN }, async () => {
+  const response = await http(
+    owner!.client,
+    "POST",
+    `/api/operators/${otherOperatorId}/invitations`,
+    { body: { email: inviteEmail("mismatch"), role: "COUNTER_AGENT" } },
+  );
   assert.equal(response.status, 403);
-
-  // Restore.
-  await db!
-    .collection("user")
-    .updateOne({ email: owner!.email }, { $set: { operatorId: ownerOperatorId } });
 });
 
 // ---------------------------------------------------------------------------
@@ -452,7 +453,7 @@ test("re-invitation works after revocation", { skip: !RUN }, async () => {
   const revoked = await http(
     owner!.client,
     "POST",
-    `/api/operator/invitations/${first.json.data.id}/revoke`,
+    `/api/operators/${ownerOperatorId}/invitations/${first.json.data.id}/revoke`,
   );
   assert.equal(revoked.status, 200);
   assert.equal(revoked.json.data.status, "REVOKED");
@@ -481,7 +482,7 @@ test("concurrent identical creation: exactly one succeeds", { skip: !RUN }, asyn
   const cookie = cookieHeader(owner!.client);
   const responses = await Promise.all(
     Array.from({ length: 4 }, () =>
-      http(null, "POST", "/api/operator/invitations", {
+      http(null, "POST", `/api/operators/${ownerOperatorId}/invitations`, {
         body: { email, role: "COUNTER_AGENT" },
         rawCookie: cookie,
       }),
@@ -513,7 +514,7 @@ test("listing: ordering, pagination, status filter", { skip: !RUN }, async () =>
     createdIds.push(response.json.data.id);
   }
 
-  const defaults = await http(owner!.client, "GET", "/api/operator/invitations");
+  const defaults = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations`);
   assert.equal(defaults.status, 200);
   assert.equal(defaults.json.data.pagination.page, 1);
   assert.equal(defaults.json.data.pagination.limit, 20);
@@ -524,20 +525,20 @@ test("listing: ordering, pagination, status filter", { skip: !RUN }, async () =>
     assert.equal(item.tokenHash, undefined);
   }
 
-  const page2 = await http(owner!.client, "GET", "/api/operator/invitations?page=2&limit=2");
+  const page2 = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations?page=2&limit=2`);
   assert.equal(page2.json.data.items.length, 2);
   assert.equal(page2.json.data.pagination.totalPages, 3);
 
   // Revoke one, then filter by status.
-  await http(owner!.client, "POST", `/api/operator/invitations/${createdIds[0]}/revoke`);
-  const revokedList = await http(owner!.client, "GET", "/api/operator/invitations?status=REVOKED");
+  await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations/${createdIds[0]}/revoke`);
+  const revokedList = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations?status=REVOKED`);
   assert.equal(revokedList.json.data.pagination.total, 1);
   assert.equal(revokedList.json.data.items[0].id, createdIds[0]);
 
-  const pendingList = await http(owner!.client, "GET", "/api/operator/invitations?status=PENDING");
+  const pendingList = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations?status=PENDING`);
   assert.equal(pendingList.json.data.pagination.total, 4);
 
-  const invalid = await http(owner!.client, "GET", "/api/operator/invitations?status=NOPE");
+  const invalid = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations?status=NOPE`);
   assert.equal(invalid.status, 400);
 });
 
@@ -545,23 +546,23 @@ test("retrieval: existing, malformed and cross-operator", { skip: !RUN }, async 
   const created = await createInvite(owner!.client, inviteEmail("retrieve"));
   const id = created.json.data.id;
 
-  const ok = await http(owner!.client, "GET", `/api/operator/invitations/${id}`);
+  const ok = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations/${id}`);
   assert.equal(ok.status, 200);
   assert.equal(ok.json.data.id, id);
   assert.equal(ok.json.data.tokenHash, undefined);
 
-  const malformed = await http(owner!.client, "GET", "/api/operator/invitations/not-an-id");
+  const malformed = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations/not-an-id`);
   assert.equal(malformed.status, 400);
 
   const missing = await http(
     owner!.client,
     "GET",
-    `/api/operator/invitations/${new ObjectId!().toHexString()}`,
+    `/api/operators/${ownerOperatorId}/invitations/${new ObjectId!().toHexString()}`,
   );
   assert.equal(missing.status, 404);
 
   // Another operator cannot see it.
-  const crossOperator = await http(otherOwner!.client, "GET", `/api/operator/invitations/${id}`);
+  const crossOperator = await http(otherOwner!.client, "GET", `/api/operators/${otherOperatorId}/invitations/${id}`);
   assert.equal(crossOperator.status, 404);
 });
 
@@ -570,7 +571,7 @@ test("cross-operator revocation returns 404", { skip: !RUN }, async () => {
   const response = await http(
     otherOwner!.client,
     "POST",
-    `/api/operator/invitations/${created.json.data.id}/revoke`,
+    `/api/operators/${otherOperatorId}/invitations/${created.json.data.id}/revoke`,
   );
   assert.equal(response.status, 404);
 });
@@ -583,12 +584,12 @@ test("revocation: repeated revoke returns 409", { skip: !RUN }, async () => {
   const created = await createInvite(owner!.client, inviteEmail("double-revoke"));
   const id = created.json.data.id;
 
-  const first = await http(owner!.client, "POST", `/api/operator/invitations/${id}/revoke`);
+  const first = await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations/${id}/revoke`);
   assert.equal(first.status, 200);
   assert.ok(first.json.data.revokedAt);
   assert.equal(first.json.data.revokedBy, owner!.userId);
 
-  const second = await http(owner!.client, "POST", `/api/operator/invitations/${id}/revoke`);
+  const second = await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations/${id}/revoke`);
   assert.equal(second.status, 409);
 });
 
@@ -599,7 +600,7 @@ test("revocation: expired invitation returns 410", { skip: !RUN }, async () => {
   const response = await http(
     owner!.client,
     "POST",
-    `/api/operator/invitations/${created.json.data.id}/revoke`,
+    `/api/operators/${ownerOperatorId}/invitations/${created.json.data.id}/revoke`,
   );
   assert.equal(response.status, 410);
 });
@@ -621,7 +622,7 @@ test("public token: pending, revoked, expired, accepted, unknown", { skip: !RUN 
   assert.equal(pendingMeta.headers.get("cache-control"), "no-store");
 
   const revoked = await createInvite(owner!.client, inviteEmail("public-revoked"));
-  await http(owner!.client, "POST", `/api/operator/invitations/${revoked.json.data.id}/revoke`);
+  await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations/${revoked.json.data.id}/revoke`);
   const revokedMeta = await http(null, "GET", `/api/invitations/${revoked.json.data.token}`);
   assert.equal(revokedMeta.json.data.status, "REVOKED");
 
@@ -661,7 +662,7 @@ test("tokens are stored hashed only; raw token appears only at creation", { skip
   const all = await db!.collection("operatorInvitations").find({}).toArray();
   assert.equal(all.some((doc: any) => JSON.stringify(doc).includes(rawToken)), false);
 
-  const list = await http(owner!.client, "GET", "/api/operator/invitations?limit=100");
+  const list = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/invitations?limit=100`);
   const listed = list.json.data.items.find((i: any) => i.id === created.json.data.id);
   assert.ok(listed);
   assert.equal(listed.token, undefined);
@@ -739,6 +740,5 @@ test("indexes: invitation indexes exist, are idempotent and correct", { skip: !R
   // Exactly one copy of each unique index after repeated initialization.
   assert.equal(indexes.filter((i) => i.name === "uniq_invitation_token_hash").length, 1);
 
-  const userIndexes = await db!.collection("user").indexes();
-  assert.ok(userIndexes.some((i) => i.name === "user_operatorId"));
+
 });

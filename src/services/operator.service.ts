@@ -93,7 +93,7 @@ export function serializeOperator(doc: OperatorDocument): SerializedOperator {
  *   be reused by anyone.
  * - REJECTED applications reserve nothing and are preserved.
  *
- * Intentionally does NOT modify the Better Auth user (role/operatorId).
+ * Intentionally does NOT modify the global Better Auth account role.
  */
 export async function registerOperator(
   input: RegisterOperatorInput,

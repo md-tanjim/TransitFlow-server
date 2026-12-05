@@ -22,12 +22,7 @@ const PASSWORD = "TestPassw0rd!123";
 const RUN = process.env.TRANSITFLOW_DB_TESTS === "1";
 const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-type Role =
-  | "PASSENGER"
-  | "OPERATOR_OWNER"
-  | "OPERATOR_MANAGER"
-  | "COUNTER_AGENT"
-  | "PLATFORM_ADMIN";
+type Role = "PASSENGER" | "PLATFORM_ADMIN";
 
 const STAFF_ROLES = ["OPERATOR_MANAGER", "COUNTER_AGENT"] as const;
 
@@ -147,9 +142,15 @@ async function createStaff(
   operatorId: string = ownerOperatorId,
 ): Promise<TestUser> {
   const user = await createUser("PASSENGER", label, { verified: true });
-  await db!
-    .collection("user")
-    .updateOne({ email: user.email }, { $set: { role, operatorId } });
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: new ObjectId!(user.userId),
+    operatorId: new ObjectId!(operatorId),
+    role,
+    status: "ACTIVE",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
   return user;
 }
 
@@ -169,15 +170,18 @@ async function createApprovedOperator(
     address: { city: "Dhaka", area: "Motijheel" },
     status,
     applicantUserId: ownerUserId,
-    ownerUserId,
     createdAt: now,
     updatedAt: now,
   });
-  await db!
-    .collection("user")
-    .updateOne({ $or: [{ _id: new ObjectId!(ownerUserId) }, { _id: ownerUserId }] }, {
-      $set: { operatorId: id.toHexString() },
-    });
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: new ObjectId!(ownerUserId),
+    operatorId: id,
+    role: "OPERATOR_OWNER",
+    status: "ACTIVE",
+    createdAt: now,
+    updatedAt: now,
+  });
   return id.toHexString();
 }
 
@@ -188,9 +192,9 @@ async function setOperatorStatus(operatorId: string, status: "APPROVED" | "SUSPE
 }
 
 async function clearAllStaff(): Promise<void> {
-  await db!
-    .collection("user")
-    .deleteMany({ role: { $in: [...STAFF_ROLES] } });
+  await db!.collection("operator_memberships").deleteMany({
+    role: { $in: [...STAFF_ROLES] },
+  });
 }
 
 async function staffDoc(email: string): Promise<any> {
@@ -250,10 +254,10 @@ before(async () => {
 
   baselineProd = await prodCounts();
 
-  owner = await createUser("OPERATOR_OWNER", "owner");
+  owner = await createUser("PASSENGER", "owner");
   ownerOperatorId = await createApprovedOperator(owner.userId, "Primary");
 
-  otherOwner = await createUser("OPERATOR_OWNER", "other-owner");
+  otherOwner = await createUser("PASSENGER", "other-owner");
   otherOperatorId = await createApprovedOperator(otherOwner.userId, "Secondary");
 });
 
@@ -283,33 +287,66 @@ after(async () => {
 // ---------------------------------------------------------------------------
 
 test("authorization: 401 unauthenticated, 403 non-owner, 403, owner allowed", { skip: !RUN }, async () => {
-  const anon = await http(null, "GET", "/api/operator/staff");
+  const anon = await http(null, "GET", `/api/operators/${ownerOperatorId}/staff`);
   assert.equal(anon.status, 401);
 
   const passenger = await createUser("PASSENGER", "authz-passenger");
-  const manager = await createUser("OPERATOR_MANAGER", "authz-manager");
-  const counterAgent = await createUser("COUNTER_AGENT", "authz-counter");
+  const managerWithoutMembership = await createUser("PASSENGER", "authz-no-membership-a");
+  const counterWithoutMembership = await createUser("PASSENGER", "authz-no-membership-b");
   const admin = await createUser("PLATFORM_ADMIN", "authz-admin");
 
   for (const [label, user] of [
     ["PASSENGER", passenger],
-    ["OPERATOR_MANAGER", manager],
-    ["COUNTER_AGENT", counterAgent],
+    ["PASSENGER_WITHOUT_MEMBERSHIP", managerWithoutMembership],
+    ["PASSENGER_WITHOUT_MEMBERSHIP", counterWithoutMembership],
     ["PLATFORM_ADMIN", admin],
   ] as const) {
-    const response = await http(user.client, "GET", "/api/operator/staff");
+    const response = await http(user.client, "GET", `/api/operators/${ownerOperatorId}/staff`);
     assert.equal(response.status, 403, `${label} list must be forbidden`);
 
     const deleteAttempt = await http(
       user.client,
       "DELETE",
-      `/api/operator/staff/${"a".repeat(24)}`,
+      `/api/operators/${ownerOperatorId}/staff/${"a".repeat(24)}`,
     );
     assert.equal(deleteAttempt.status, 403, `${label} delete must be forbidden`);
   }
 
-  const allowed = await http(owner!.client, "GET", "/api/operator/staff");
+  const allowed = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/staff`);
   assert.equal(allowed.status, 200);
+});
+
+test("company context: one account can have different roles in different operators", { skip: !RUN }, async () => {
+  // The owner is an OWNER in Company A, but only a MANAGER in Company B.
+  await db!.collection("operator_memberships").insertOne({
+    _id: new ObjectId!(),
+    userId: new ObjectId!(owner!.userId),
+    operatorId: new ObjectId!(otherOperatorId),
+    role: "OPERATOR_MANAGER",
+    status: "ACTIVE",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  const companyA = await http(
+    owner!.client,
+    "GET",
+    `/api/operators/${ownerOperatorId}/staff`,
+  );
+  assert.equal(companyA.status, 200, companyA.text);
+
+  const companyB = await http(
+    owner!.client,
+    "GET",
+    `/api/operators/${otherOperatorId}/staff`,
+  );
+  assert.equal(companyB.status, 403, "OPERATOR_MANAGER membership must not grant owner-only access");
+
+  const memberships = await db!.collection("operator_memberships")
+    .find({ userId: new ObjectId!(owner!.userId) })
+    .toArray();
+  assert.equal(memberships.find((m) => m.operatorId.toHexString() === ownerOperatorId)?.role, "OPERATOR_OWNER");
+  assert.equal(memberships.find((m) => m.operatorId.toHexString() === otherOperatorId)?.role, "OPERATOR_MANAGER");
 });
 
 // ---------------------------------------------------------------------------
@@ -333,7 +370,7 @@ test("listing: only own-operator managers and counter agents, ordered newest fir
   const passenger = await createUser("PASSENGER", "listing-passenger");
   const otherOperatorStaff = await createStaff("listing-other", "COUNTER_AGENT", otherOperatorId);
 
-  const all = await http(owner!.client, "GET", "/api/operator/staff?limit=100");
+  const all = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/staff?limit=100`);
   assert.equal(all.status, 200);
   assert.equal(all.json.data.pagination.total, 5, "only own-operator staff are counted");
   assert.equal(all.json.data.items.length, 5);
@@ -366,7 +403,7 @@ test("listing: only own-operator managers and counter agents, ordered newest fir
   }
 
   // 11. Pagination.
-  const page2 = await http(owner!.client, "GET", "/api/operator/staff?page=2&limit=2");
+  const page2 = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/staff?page=2&limit=2`);
   assert.equal(page2.json.data.pagination.page, 2);
   assert.equal(page2.json.data.pagination.limit, 2);
   assert.equal(page2.json.data.pagination.total, 5);
@@ -377,9 +414,9 @@ test("listing: only own-operator managers and counter agents, ordered newest fir
     [expected[2].email, expected[1].email],
   );
 
-  const bad = await http(owner!.client, "GET", "/api/operator/staff?page=0");
+  const bad = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/staff?page=0`);
   assert.equal(bad.status, 400);
-  const unknown = await http(owner!.client, "GET", "/api/operator/staff?extra=1");
+  const unknown = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/staff?extra=1`);
   assert.equal(unknown.status, 400);
 
   await clearAllStaff();
@@ -391,7 +428,7 @@ test("listing: suspended operator owner can still list staff", { skip: !RUN }, a
   await setOperatorStatus(ownerOperatorId, "SUSPENDED");
 
   try {
-    const response = await http(owner!.client, "GET", "/api/operator/staff");
+    const response = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/staff`);
     assert.equal(response.status, 200, response.text);
     assert.equal(response.json.data.pagination.total, 1);
   } finally {
@@ -415,31 +452,39 @@ test("removal: manager and counter agent are removed with correct state", { skip
   const managerResponse = await http(
     owner!.client,
     "DELETE",
-    `/api/operator/staff/${manager.userId}`,
+    `/api/operators/${ownerOperatorId}/staff/${manager.userId}`,
   );
   assert.equal(managerResponse.status, 200, managerResponse.text);
-  assert.equal(managerResponse.json.data.role, "PASSENGER");
-  assert.equal(managerResponse.json.data.previousRole, "OPERATOR_MANAGER");
-  assert.equal(managerResponse.json.data.operatorId, null);
+  assert.equal(managerResponse.json.data.role, "OPERATOR_MANAGER");
+  assert.equal(managerResponse.json.data.status, "REMOVED");
   assert.equal(managerResponse.json.data.email, manager.email);
 
-  // 16-17. DB state after removal.
+  // Removal changes the company membership, not the global account.
   const managerDoc = await staffDoc(manager.email);
   assert.equal(managerDoc.role, "PASSENGER");
-  assert.ok(!("operatorId" in managerDoc), "operatorId must be unset");
+  const managerMembership = await db!.collection("operator_memberships").findOne({
+    operatorId: new ObjectId!(ownerOperatorId),
+    userId: new ObjectId!(manager.userId),
+  });
+  assert.equal(managerMembership?.status, "REMOVED");
 
   // 15. Counter agent removal.
   const counterResponse = await http(
     owner!.client,
     "DELETE",
-    `/api/operator/staff/${counterAgent.userId}`,
+    `/api/operators/${ownerOperatorId}/staff/${counterAgent.userId}`,
   );
   assert.equal(counterResponse.status, 200, counterResponse.text);
-  assert.equal(counterResponse.json.data.previousRole, "COUNTER_AGENT");
+  assert.equal(counterResponse.json.data.role, "COUNTER_AGENT");
+  assert.equal(counterResponse.json.data.status, "REMOVED");
 
   const counterDoc = await staffDoc(counterAgent.email);
   assert.equal(counterDoc.role, "PASSENGER");
-  assert.ok(!("operatorId" in counterDoc));
+  const counterMembership = await db!.collection("operator_memberships").findOne({
+    operatorId: new ObjectId!(ownerOperatorId),
+    userId: new ObjectId!(counterAgent.userId),
+  });
+  assert.equal(counterMembership?.status, "REMOVED");
 
   // 18. Account stays intact: same user document and no records deleted.
   const stillExists = await db!
@@ -455,22 +500,22 @@ test("removal: manager and counter agent are removed with correct state", { skip
   await clearAllStaff();
 });
 
-test("removal: removed user loses owner-only access; session reflects new role", { skip: !RUN }, async () => {
+test("removal: removed membership loses company access; global session remains unchanged", { skip: !RUN }, async () => {
   await clearAllStaff();
   const staff = await createStaff("post-removal", "OPERATOR_MANAGER");
 
-  const before = await http(staff.client, "GET", "/api/operator/staff");
+  const before = await http(staff.client, "GET", `/api/operators/${ownerOperatorId}/staff`);
   assert.equal(before.status, 403, "staff cannot access owner endpoints before removal either");
 
-  await http(owner!.client, "DELETE", `/api/operator/staff/${staff.userId}`);
+  await http(owner!.client, "DELETE", `/api/operators/${ownerOperatorId}/staff/${staff.userId}`);
 
-  // 19 + 26: fresh authenticated request reflects the DB role immediately.
+  // The fresh session remains a global PASSENGER; company roles live in memberships.
   const session = await http(staff.client, "GET", "/api/auth/get-session");
   assert.equal(session.status, 200);
   assert.equal(session.json?.user?.role, "PASSENGER");
   assert.equal(session.json?.user?.operatorId ?? null, null);
 
-  const after = await http(staff.client, "GET", "/api/operator/staff");
+  const after = await http(staff.client, "GET", `/api/operators/${ownerOperatorId}/staff`);
   assert.equal(after.status, 403, "removed user must be refused by owner endpoints");
 
   // Their session is still valid (they can use public auth endpoints).
@@ -481,12 +526,17 @@ test("removal: removed user loses owner-only access; session reflects new role",
 });
 
 test("removal: owner cannot remove themselves (409)", { skip: !RUN }, async () => {
-  const response = await http(owner!.client, "DELETE", `/api/operator/staff/${owner!.userId}`);
+  const response = await http(owner!.client, "DELETE", `/api/operators/${ownerOperatorId}/staff/${owner!.userId}`);
   assert.equal(response.status, 409);
 
   const doc = await staffDoc(owner!.email);
-  assert.equal(doc.role, "OPERATOR_OWNER");
-  assert.equal(doc.operatorId, ownerOperatorId);
+  assert.equal(doc.role, "PASSENGER", "company ownership must not change the global account role");
+  const membership = await db!.collection("operator_memberships").findOne({
+    operatorId: new ObjectId!(ownerOperatorId),
+    userId: new ObjectId!(owner!.userId),
+  });
+  assert.equal(membership?.role, "OPERATOR_OWNER");
+  assert.equal(membership?.status, "ACTIVE");
 });
 
 test("removal: another operator's staff and unknown users are 404", { skip: !RUN }, async () => {
@@ -495,16 +545,20 @@ test("removal: another operator's staff and unknown users are 404", { skip: !RUN
   const passenger = await createUser("PASSENGER", "cannot-remove-passenger");
 
   // 21. Other operator's staff — scoped lookup, no existence disclosure.
-  const cross = await http(owner!.client, "DELETE", `/api/operator/staff/${otherStaff.userId}`);
+  const cross = await http(owner!.client, "DELETE", `/api/operators/${ownerOperatorId}/staff/${otherStaff.userId}`);
   assert.equal(cross.status, 404);
-  assert.equal((await staffDoc(otherStaff.email)).role, "OPERATOR_MANAGER");
-  assert.equal((await staffDoc(otherStaff.email)).operatorId, otherOperatorId);
+  assert.equal((await staffDoc(otherStaff.email)).role, "PASSENGER");
+  const otherMembership = await db!.collection("operator_memberships").findOne({
+    operatorId: new ObjectId!(otherOperatorId),
+    userId: new ObjectId!(otherStaff.userId),
+  });
+  assert.equal(otherMembership?.status, "ACTIVE");
 
   // 22. Passenger (no operator assignment).
   const passengerAttempt = await http(
     owner!.client,
     "DELETE",
-    `/api/operator/staff/${passenger.userId}`,
+    `/api/operators/${ownerOperatorId}/staff/${passenger.userId}`,
   );
   assert.equal(passengerAttempt.status, 404);
   assert.equal((await staffDoc(passenger.email)).role, "PASSENGER");
@@ -513,12 +567,12 @@ test("removal: another operator's staff and unknown users are 404", { skip: !RUN
   const missing = await http(
     owner!.client,
     "DELETE",
-    `/api/operator/staff/${new ObjectId!().toHexString()}`,
+    `/api/operators/${ownerOperatorId}/staff/${new ObjectId!().toHexString()}`,
   );
   assert.equal(missing.status, 404);
 
   // Malformed id rejected by validation.
-  const malformed = await http(owner!.client, "DELETE", "/api/operator/staff/not-an-id");
+  const malformed = await http(owner!.client, "DELETE", `/api/operators/${ownerOperatorId}/staff/not-an-id`);
   assert.equal(malformed.status, 400);
 
   await clearAllStaff();
@@ -530,9 +584,14 @@ test("removal: suspended operator owner can still remove staff", { skip: !RUN },
   await setOperatorStatus(ownerOperatorId, "SUSPENDED");
 
   try {
-    const response = await http(owner!.client, "DELETE", `/api/operator/staff/${staff.userId}`);
+    const response = await http(owner!.client, "DELETE", `/api/operators/${ownerOperatorId}/staff/${staff.userId}`);
     assert.equal(response.status, 200, response.text);
     assert.equal((await staffDoc(staff.email)).role, "PASSENGER");
+    const membership = await db!.collection("operator_memberships").findOne({
+      operatorId: new ObjectId!(ownerOperatorId),
+      userId: new ObjectId!(staff.userId),
+    });
+    assert.equal(membership?.status, "REMOVED");
   } finally {
     await setOperatorStatus(ownerOperatorId, "APPROVED");
     await clearAllStaff();
@@ -545,9 +604,9 @@ test("removal: concurrent attempts perform only one transition", { skip: !RUN },
   const cookie = cookieHeader(owner!.client);
 
   const responses = await Promise.all([
-    http(null, "DELETE", `/api/operator/staff/${staff.userId}`, { rawCookie: cookie }),
-    http(null, "DELETE", `/api/operator/staff/${staff.userId}`, { rawCookie: cookie }),
-    http(null, "DELETE", `/api/operator/staff/${staff.userId}`, { rawCookie: cookie }),
+    http(null, "DELETE", `/api/operators/${ownerOperatorId}/staff/${staff.userId}`, { rawCookie: cookie }),
+    http(null, "DELETE", `/api/operators/${ownerOperatorId}/staff/${staff.userId}`, { rawCookie: cookie }),
+    http(null, "DELETE", `/api/operators/${ownerOperatorId}/staff/${staff.userId}`, { rawCookie: cookie }),
   ]);
 
   const statuses = responses.map((r) => r.status);
@@ -561,6 +620,11 @@ test("removal: concurrent attempts perform only one transition", { skip: !RUN },
   const doc = await staffDoc(staff.email);
   assert.equal(doc.role, "PASSENGER");
   assert.ok(!("operatorId" in doc));
+  const removedMembership = await db!.collection("operator_memberships").findOne({
+    operatorId: new ObjectId!(ownerOperatorId),
+    userId: new ObjectId!(staff.userId),
+  });
+  assert.equal(removedMembership?.status, "REMOVED");
 
   await clearAllStaff();
 });
@@ -598,7 +662,7 @@ test("regression: invitation creation/acceptance and Phase 4A/4B still work", { 
 
   // Stage 4C.3: invitation creation + acceptance still work.
   const invitee = await createUser("PASSENGER", "staff-regress-invitee", { verified: true });
-  const created = await http(owner!.client, "POST", "/api/operator/invitations", {
+  const created = await http(owner!.client, "POST", `/api/operators/${ownerOperatorId}/invitations`, {
     body: { email: invitee.email, role: "OPERATOR_MANAGER" },
   });
   assert.equal(created.status, 201, created.text);
@@ -609,11 +673,18 @@ test("regression: invitation creation/acceptance and Phase 4A/4B still work", { 
   assert.equal(accepted.status, 200, accepted.text);
 
   const inviteeDoc = await staffDoc(invitee.email);
-  assert.equal(inviteeDoc.role, "OPERATOR_MANAGER");
-  assert.equal(inviteeDoc.operatorId, ownerOperatorId);
+  assert.equal(inviteeDoc.role, "PASSENGER", "acceptance must not change the global account role");
+  assert.ok(!("operatorId" in inviteeDoc), "acceptance must not assign a global operatorId");
 
-  // The newly promoted member is now visible in the staff list.
-  const list = await http(owner!.client, "GET", "/api/operator/staff?limit=100");
+  const inviteeMembership = await db!.collection("operator_memberships").findOne({
+    operatorId: new ObjectId!(ownerOperatorId),
+    userId: new ObjectId!(invitee.userId),
+  });
+  assert.equal(inviteeMembership?.role, "OPERATOR_MANAGER");
+  assert.equal(inviteeMembership?.status, "ACTIVE");
+
+  // The new company membership is now visible in the staff list.
+  const list = await http(owner!.client, "GET", `/api/operators/${ownerOperatorId}/staff?limit=100`);
   assert.equal(list.status, 200);
   assert.ok(list.json.data.items.some((i: any) => i.email === invitee.email));
 

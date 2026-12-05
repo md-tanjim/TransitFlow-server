@@ -8,7 +8,7 @@ import {
   revokeOperatorInvitation,
 } from "../controllers/operator-invitation.controller.js";
 import { requireAuth } from "../middlewares/auth.middleware.js";
-import { allowRoles } from "../middlewares/role.middleware.js";
+import { requireOperatorMembership } from "../middlewares/operator-membership.middleware.js";
 import {
   validateBody,
   validateParams,
@@ -17,36 +17,44 @@ import {
 import {
   createOperatorInvitationSchema,
   listOperatorInvitationsQuerySchema,
-  operatorInvitationIdParamsSchema,
 } from "../validations/operator-invitation.validation.js";
+import {
+  operatorIdParamsSchema,
+  operatorInvitationParamsSchema,
+} from "../validations/operator-membership.validation.js";
 
 export function createOperatorInvitationRouter(auth: Auth): Router {
-  const router = Router();
+  const router = Router({ mergeParams: true });
 
-  // Only operator owners manage their staff invitations.
-  router.use(requireAuth(auth), allowRoles("OPERATOR_OWNER"));
+  // Only an ACTIVE OPERATOR_OWNER membership can manage company invitations.
+  router.use(
+    requireAuth(auth),
+    requireOperatorMembership("OPERATOR_OWNER"),
+  );
 
   router.post(
     "/",
+    validateParams(operatorIdParamsSchema),
     validateBody(createOperatorInvitationSchema),
     createOperatorInvitation,
   );
 
   router.get(
     "/",
+    validateParams(operatorIdParamsSchema),
     validateQuery(listOperatorInvitationsQuerySchema),
     listOperatorInvitations,
   );
 
   router.get(
     "/:id",
-    validateParams(operatorInvitationIdParamsSchema),
+    validateParams(operatorInvitationParamsSchema),
     getOperatorInvitation,
   );
 
   router.post(
     "/:id/revoke",
-    validateParams(operatorInvitationIdParamsSchema),
+    validateParams(operatorInvitationParamsSchema),
     revokeOperatorInvitation,
   );
 

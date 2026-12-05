@@ -52,7 +52,7 @@ export function handleAdminOperatorError(
   if (error instanceof OperatorApplicantNotPromotableError) {
     res.status(409).json({
       success: false,
-      message: "The applicant cannot be promoted to operator owner",
+      message: "The applicant account is not eligible to own an operator",
     });
     return;
   }

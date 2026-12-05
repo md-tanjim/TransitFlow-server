@@ -176,17 +176,6 @@ test("PLATFORM_ADMIN on PLATFORM_ADMIN-only route -> allowed", () => {
   assert.equal(r.nextCalled, true);
 });
 
-test("OPERATOR_MANAGER on OWNER+MANAGER route -> allowed", () => {
-  const r = runRole("OPERATOR_MANAGER", ["OPERATOR_OWNER", "OPERATOR_MANAGER"]);
-  assert.equal(r.nextCalled, true);
-});
-
-test("OPERATOR_MANAGER on OWNER-only route -> 403 (no hierarchy)", () => {
-  const r = runRole("OPERATOR_MANAGER", ["OPERATOR_OWNER"]);
-  assert.equal(r.nextCalled, false);
-  assert.equal(r.status, 403);
-});
-
 test("no attached session -> 401 (defensive)", () => {
   const r = runRole(undefined, ["PLATFORM_ADMIN"]);
   assert.equal(r.nextCalled, false);

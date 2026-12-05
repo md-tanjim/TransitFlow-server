@@ -28,7 +28,7 @@ import {
   UserAlreadyAssignedToOperatorError,
   UserRoleIncompatibleError,
 } from "../services/operator-invitation.service.js";
-import { getOwnerContext } from "../utils/owner-context.js";
+import { getOperatorContext } from "../utils/operator-context.js";
 import type {
   AcceptOperatorInvitationInput,
   CreateOperatorInvitationInput,
@@ -150,18 +150,18 @@ export function handleInvitationError(
   next(error);
 }
 
-/** POST /api/operator/invitations */
+/** POST /api/operators/:operatorId/invitations */
 export async function createOperatorInvitation(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    const context = getOwnerContext(req, res);
+    const context = getOperatorContext(req, res);
     if (!context) return;
 
     const result = await createOperatorInvitationService(
-      context.ownerUserId,
+      context.userId,
       context.operatorId,
       req.body as CreateOperatorInvitationInput,
     );
@@ -176,19 +176,19 @@ export async function createOperatorInvitation(
   }
 }
 
-/** GET /api/operator/invitations */
+/** GET /api/operators/:operatorId/invitations */
 export async function listOperatorInvitations(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    const context = getOwnerContext(req, res);
+    const context = getOperatorContext(req, res);
     if (!context) return;
 
     const query = req.validatedQuery as ListOperatorInvitationsQuery;
     const result = await listOperatorInvitationsService(
-      context.ownerUserId,
+      context.userId,
       context.operatorId,
       query,
     );
@@ -199,19 +199,19 @@ export async function listOperatorInvitations(
   }
 }
 
-/** GET /api/operator/invitations/:id */
+/** GET /api/operators/:operatorId/invitations/:id */
 export async function getOperatorInvitation(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    const context = getOwnerContext(req, res);
+    const context = getOperatorContext(req, res);
     if (!context) return;
 
     const { id } = req.validatedParams as OperatorInvitationIdParams;
     const invitation = await getOperatorInvitationByIdService(
-      context.ownerUserId,
+      context.userId,
       context.operatorId,
       id,
     );
@@ -222,19 +222,19 @@ export async function getOperatorInvitation(
   }
 }
 
-/** POST /api/operator/invitations/:id/revoke */
+/** POST /api/operators/:operatorId/invitations/:id/revoke */
 export async function revokeOperatorInvitation(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    const context = getOwnerContext(req, res);
+    const context = getOperatorContext(req, res);
     if (!context) return;
 
     const { id } = req.validatedParams as OperatorInvitationIdParams;
     const invitation = await revokeOperatorInvitationService(
-      context.ownerUserId,
+      context.userId,
       context.operatorId,
       id,
     );

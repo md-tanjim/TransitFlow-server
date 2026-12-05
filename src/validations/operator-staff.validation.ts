@@ -7,7 +7,7 @@ import { z } from "zod";
  * ignored.
  */
 
-/** GET /api/operator/staff — pagination only. */
+/** GET /api/operators/:operatorId/staff — pagination only. */
 export const listOperatorStaffQuerySchema = z
   .object({
     page: z.coerce.number().int().min(1).default(1),

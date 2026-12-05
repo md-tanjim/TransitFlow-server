@@ -22,11 +22,11 @@ export function createOperatorRouter(auth: Auth): Router {
     submitOperatorApplication,
   );
 
-  // Viewable while pending and after a later promotion to OPERATOR_OWNER.
+  // Operator ownership is a company membership, not a global account role.
   router.get(
     "/my-application",
     requireAuth(auth),
-    allowRoles("PASSENGER", "OPERATOR_OWNER"),
+    allowRoles("PASSENGER"),
     getMyOperatorApplication,
   );
 
