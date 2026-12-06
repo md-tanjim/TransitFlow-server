@@ -1,6 +1,6 @@
 # TransitFlow Phase 5.1 — Domain Design
 
-> Status: agreed design and backend foundations. This document does not claim that Phase 5 CRUD APIs or user interfaces are implemented.
+> Status: agreed domain design and backend foundations; Stages 5.2 and 5.3 API implementation status is recorded below. No frontend UI is implied.
 > Decision date: 2026-12-06.
 
 ## 1. Confirmed design choices
@@ -101,7 +101,7 @@ The backend permission matrix is defined in `src/types/operator-permission.ts`, 
 
 ## 6. Planned API contract
 
-These are the agreed API shapes for implementation in Stages 5.2–5.4. They are not registered endpoints yet.
+The bus endpoints are implemented in Stage 5.2. The location catalogue and operator route endpoints are implemented in Stage 5.3. Schedule-template and trip endpoints remain planned for Stage 5.4.
 
 ### Shared locations
 
@@ -111,6 +111,13 @@ These are the agreed API shapes for implementation in Stages 5.2–5.4. They are
 | POST | `/api/admin/locations` | PLATFORM_ADMIN |
 | PATCH | `/api/admin/locations/:locationId` | PLATFORM_ADMIN |
 | POST | `/api/admin/locations/:locationId/deactivate` | PLATFORM_ADMIN |
+
+Location API implementation details:
+- Public GET returns ACTIVE locations only and supports `q`, `city`, `district`, `division`, `type`, `page` and `limit` filters.
+- Create/update requests are strict. Slugs are normalized to lowercase kebab-case and must be unique. `normalizedName` is server-derived from the display name.
+- Coordinates enter the API as `longitude` and `latitude`; the service stores a GeoJSON Point using `[longitude, latitude]` order.
+- Deactivation changes status to INACTIVE and is rejected with 409 while any ACTIVE route references the location. It is not a delete.
+- Reactivation uses PATCH with `status: "ACTIVE"`. Inactive locations remain available in route detail/list serialization for historical context, but cannot be selected when creating/updating/reactivating an active route.
 
 ### Buses
 
@@ -122,6 +129,15 @@ These are the agreed API shapes for implementation in Stages 5.2–5.4. They are
 | PATCH | `/api/operators/:operatorId/buses/:busId` | Owner, Manager |
 | POST | `/api/operators/:operatorId/buses/:busId/deactivate` | Owner, Manager |
 
+Bus API implementation details:
+- List filters: `page`, `limit`, `status`, `vehicleType`, `serviceType` and `q` (literal text search across registration number/display name).
+- Create normalizes registration numbers to uppercase and collapses repeated spaces. The compound unique index prevents duplicates within an operator, including inactive buses.
+- Seat layout input contains only the seat array. The server assigns the 1000 × 1000 canvas and layout version. Seat IDs and labels must be unique; seat positions must fit inside the canvas; the API accepts 1–120 seats.
+- Capacity is returned as the derived number of seats, not persisted as a separate property.
+- PATCH is partial and may set status to `ACTIVE` or `MAINTENANCE`. An INACTIVE bus is reactivated using PATCH with `status: "ACTIVE"`; other edits to an inactive bus are rejected until it is reactivated.
+- POST `deactivate` changes ACTIVE/MAINTENANCE to INACTIVE. A second deactivation returns 409. Its registration remains reserved, and existing trips are not rewritten.
+- Updates compare the bus's observed `updatedAt` and status before writing. If another request changes the bus in between, the stale update returns 409.
+
 ### Routes
 
 | Method | Endpoint | Access |
@@ -131,6 +147,16 @@ These are the agreed API shapes for implementation in Stages 5.2–5.4. They are
 | GET | `/api/operators/:operatorId/routes/:routeId` | All active operator members |
 | PATCH | `/api/operators/:operatorId/routes/:routeId` | Owner, Manager |
 | POST | `/api/operators/:operatorId/routes/:routeId/deactivate` | Owner, Manager |
+
+Route API implementation details:
+- Every route is scoped to the operator ID established by `requireOperatorMembership`; company scope is never taken from a client body field.
+- A route request supplies only its ordered `stops` array; the service derives `originLocationId` from the first stop and `destinationLocationId` from the final stop.
+- Stop sequence starts at 1 and must be contiguous. Location IDs cannot repeat within a route. First stop must allow boarding; final stop must allow drop-off.
+- Stop arrival/departure minute offsets must be chronological. The destination arrival offset must not exceed the route estimated duration.
+- All referenced locations must exist and be ACTIVE when a route is created, updated or reactivated.
+- List filters: `page`, `limit`, `status`, `originLocationId`, `destinationLocationId` and `q` (literal route-name search). Responses enrich stop references with shared location display information.
+- Deactivation changes status to INACTIVE rather than deleting the route. A route may be reactivated by PATCH with `status: "ACTIVE"` only when every referenced location is ACTIVE.
+- Route details can still display inactive locations for an inactive historical route; location changes do not rewrite the route's location references.
 
 ### Schedule templates and trips
 
@@ -171,6 +197,25 @@ The live definitions are in `src/config/indexes.ts` and are created during the e
 | trips | `trip_od_date_status_departure` | Cross-operator passenger search in Phase 6 |
 | trips | `trip_operator_route_date` | Route schedule lookup |
 
-## 8. Stage boundary
+## 8. Stage implementation status
 
-Stage 5.1 establishes the domain types, collection names, indexes, permission matrix, API contract and design notes. It does not yet implement resource CRUD controllers/services, location administration, Zod resource schemas, trip generation or conflict validation. Those are implemented and tested in the next stages.
+### Stage 5.1 — Domain design and foundations
+Complete. Domain types, collection names, MongoDB indexes, API contract, permission matrix and these design notes are established.
+
+### Stage 5.2 — Bus management APIs
+Complete. Bus list/create/detail/update/deactivate endpoints are implemented with operator membership and action-permission checks, strict Zod validation, registration uniqueness, versioned seat layouts, derived capacity and integration tests.
+
+Files: `src/validations/operator-bus.validation.ts`, `src/services/operator-bus.service.ts`, `src/controllers/operator-bus.controller.ts`, `src/routes/operator-bus.routes.ts`, and the bus router mount in `src/app.ts`.
+
+Tests: `test/operator-bus.validation.test.ts` and `test/operator-bus.integration.test.ts`.
+
+### Stage 5.3 — Shared locations and route management APIs
+Complete. Implemented public active-location search, PLATFORM_ADMIN create/update/deactivate/reactivate, route create/list/detail/update/deactivate/reactivate, strict Zod schemas, location-reference and stop-timing validation, operator membership/action permissions, and isolated integration tests.
+
+Files: `src/validations/location.validation.ts`, `src/services/location.service.ts`, `src/controllers/location.controller.ts`, `src/routes/location.routes.ts`; `src/validations/operator-route.validation.ts`, `src/services/operator-route.service.ts`, `src/controllers/operator-route.controller.ts`, `src/routes/operator-route.routes.ts`; both routers are mounted from `src/app.ts`.
+
+Tests: `test/location.validation.test.ts`, `test/operator-route.validation.test.ts`, `test/locations-routes.integration.test.ts`.
+
+### Remaining stages
+- Stage 5.4: recurring schedule templates and concrete dated trip APIs/generation.
+- Stage 5.5: same-bus conflict validation, turnaround policy, authorization review and integration tests.

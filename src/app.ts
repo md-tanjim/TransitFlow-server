@@ -9,7 +9,10 @@ import { createAdminOperatorRouter } from "./routes/admin.operator.routes.js";
 import { createInvitationRouter } from "./routes/invitation.routes.js";
 import { createOperatorInvitationRouter } from "./routes/operator-invitation.routes.js";
 import { createOperatorRouter } from "./routes/operator.routes.js";
+import { createOperatorBusRouter } from "./routes/operator-bus.routes.js";
 import { createOperatorStaffRouter } from "./routes/operator-staff.routes.js";
+import { createLocationRouter } from "./routes/location.routes.js";
+import { createOperatorRouteRouter } from "./routes/operator-route.routes.js";
 
 export function createApp(auth: Auth) {
   const app = express();
@@ -49,6 +52,12 @@ export function createApp(auth: Auth) {
   app.use("/api/operators/:operatorId/invitations", createOperatorInvitationRouter(auth));
 
   app.use("/api/operators/:operatorId/staff", createOperatorStaffRouter(auth));
+
+  app.use("/api/operators/:operatorId/buses", createOperatorBusRouter(auth));
+
+  app.use("/api/operators/:operatorId/routes", createOperatorRouteRouter(auth));
+
+  app.use("/api", createLocationRouter(auth));
 
   app.use("/api/invitations", createInvitationRouter(auth));
 

@@ -18,8 +18,8 @@ export interface SeatPosition {
   y: number;
   width: number;
   height: number;
-  rotation?: number;
-  level?: 1 | 2;
+  rotation?: number | undefined;
+  level?: 1 | 2 | undefined;
 }
 
 /** The id is stable within a bus layout and will identify a seat in Phase 6. */
