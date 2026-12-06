@@ -1,0 +1,176 @@
+# TransitFlow Phase 5.1 — Domain Design
+
+> Status: agreed design and backend foundations. This document does not claim that Phase 5 CRUD APIs or user interfaces are implemented.
+> Decision date: 2026-12-06.
+
+## 1. Confirmed design choices
+
+- Scheduling supports both recurring templates and individually managed dated trips.
+- Routes reference reusable locations in a separate collection.
+- Bus seat layouts are flexible visual layouts, not merely a list of seat labels.
+- Operator permissions are action-based. Owner and Manager manage Phase 5 operations; Counter Agent is read-only for Phase 5.
+- A recurring template is a rule, not a trip. Each generated departure becomes its own dated Trip record.
+
+## 2. Collections and ownership
+
+| Collection | Scope | Purpose |
+|---|---|---|
+| `locations` | Platform-wide | Reusable bus terminals and stops |
+| `buses` | Operator-scoped | Physical vehicles and seat layouts |
+| `routes` | Operator-scoped | Reusable ordered journeys through locations |
+| `schedule_templates` | Operator-scoped | Recurring weekly departure rules |
+| `trips` | Operator-scoped | Concrete dated departures |
+
+All operator-owned documents carry an `operatorId: ObjectId`. A query or write must derive that ID from the verified `req.operatorContext`, not from a client-provided body field or global user property.
+
+The location catalogue is shared across operators and maintained by PLATFORM_ADMIN. Operators can reference active locations but cannot create or modify the shared catalogue through their company APIs. This avoids separate spellings/duplicates for the same physical terminal and supports cross-operator passenger search in Phase 6.
+
+## 3. Domain model
+
+### Location
+
+A shared physical bus terminal or stop. It has a unique slug, display name, normalized name, aliases, type, city, district, division, optional address and optional GeoJSON point. Coordinates use GeoJSON order `[longitude, latitude]`. Inactive locations cannot be selected for new routes.
+
+### Bus
+
+A physical vehicle owned by one operator. It stores a normalized registration number, optional display name, vehicle type, service type, amenities, operational status and seat layout. Registration number is unique within an operator, regardless of bus status.
+
+Seat layout uses a 1000 × 1000 logical canvas. Each seat has a stable ID, display label, category and x/y/width/height position, with optional rotation and deck level. This can represent 2+2, 2+1, sleeper and double-decker arrangements without hardcoding a single grid.
+
+Passenger capacity is derived from `seatLayout.seats.length`; it is not stored separately and cannot drift out of sync. Increment the seat layout version when the layout changes. A trip stores a snapshot of the layout used when it was created.
+
+Bus statuses: `ACTIVE`, `MAINTENANCE`, `INACTIVE`. Only ACTIVE buses may be assigned to new trips or used to generate trips.
+
+### Route
+
+A reusable operator-owned journey. It stores its name, explicit origin/destination location IDs, estimated duration, optional distance, status and an ordered `stops` array. Each stop references a shared location and stores sequence, arrival/departure minute offsets from the route departure, and whether boarding/dropping is allowed.
+
+Origin and destination IDs are also stored at the route root for efficient origin/destination filtering. They must match the first and last entries in `stops`. Sequence values must be unique and ordered; every referenced location must be active.
+
+Route statuses: `ACTIVE`, `INACTIVE`. Only ACTIVE routes may be assigned to new trips or used for generation.
+
+### Schedule template
+
+One recurring departure rule for a particular operator, bus and route. It contains ISO weekdays (Monday = 1 through Sunday = 7), a local departure time in `HH:mm`, an effective date range and timezone `Asia/Dhaka`.
+
+Statuses: `ACTIVE`, `PAUSED`, `ARCHIVED`. Pausing/archiving a template stops future generation; it does not rewrite or cancel trips already generated from it.
+
+Template generation is an explicit operation over a requested date range. Each eligible date creates an independent Trip. A unique index on `(scheduleTemplateId, serviceDate)` makes generation idempotent for each template/date pair. A template can have multiple distinct departures by using separate templates.
+
+### Trip
+
+One concrete dated departure, created manually or generated from a template. It stores operator, bus and route references, Bangladesh-local service date, actual departure/arrival instants, origin/destination, lifecycle status and snapshots of route name, bus registration, ordered stop names/times and seat layout.
+
+Trip timestamps are stored as MongoDB Dates (UTC instants). Template local times and service dates are interpreted in `Asia/Dhaka` (UTC+06:00). API date-time values must be ISO 8601 with an explicit offset; date-only fields use `YYYY-MM-DD`.
+
+The snapshots ensure that later edits to a bus seat layout, route stops or location display name do not silently change an already-created departure. Changes apply to future trips only. Phase 6 will create seat inventory/booking records against each trip and its seat snapshot.
+
+Trip statuses: `SCHEDULED`, `CANCELLED`, `COMPLETED`. Booking availability states such as FULL or SOLD_OUT are not Phase 5 trip statuses; they belong to Phase 6 inventory.
+
+## 4. Lifecycle and integrity rules
+
+- Never hard-delete buses, routes, templates or trips. Use status changes so historical trips and references remain explainable.
+- Inactive/maintenance buses and inactive routes cannot be used for new trips or template generation.
+- A bus and route referenced by a trip must belong to the same operator as that trip.
+- A trip is an immutable snapshot of the route/bus configuration at creation, apart from its operational lifecycle fields.
+- A template update affects future generation only. It does not rewrite already-generated trips.
+- The same bus must not be assigned to overlapping, non-cancelled trips. The service layer must check this before insert/update; the index supports the lookup but cannot enforce interval overlap by itself.
+- The exact turnaround/buffer time between back-to-back trips is intentionally not hardcoded in this stage. Phase 5.5 must define/configure that business rule before conflict validation is finalized.
+- Every company query must include the verified operator ID. Referenced buses, routes and templates must be fetched with that same operator ID to prevent cross-company references.
+
+## 5. Permission matrix
+
+All permissions below apply only after `requireOperatorMembership` has verified an ACTIVE membership for the explicit operator ID.
+
+| Phase 5 action | Owner | Manager | Counter Agent |
+|---|---:|---:|---:|
+| View buses, routes, schedules and trips | Yes | Yes | Yes |
+| Create buses and routes | Yes | Yes | No |
+| Update buses and routes | Yes | Yes | No |
+| Deactivate/activate buses and routes | Yes | Yes | No |
+| Create/update schedule templates | Yes | Yes | No |
+| Pause/resume templates | Yes | Yes | No |
+| Generate dated trips from templates | Yes | Yes | No |
+| Create/update dated trips | Yes | Yes | No |
+| Cancel a dated trip | Yes | Yes | No |
+| Hard-delete operational records | No | No | No |
+
+PLATFORM_ADMIN manages the global location catalogue. This is separate from operator membership permissions. Counter-agent ticket sales and booking permissions are not decided here; those belong to Phase 6.
+
+The backend permission matrix is defined in `src/types/operator-permission.ts`, checked by `src/utils/operator-permissions.ts`, and exposed as middleware by `src/middlewares/operator-permission.middleware.ts`.
+
+## 6. Planned API contract
+
+These are the agreed API shapes for implementation in Stages 5.2–5.4. They are not registered endpoints yet.
+
+### Shared locations
+
+| Method | Endpoint | Access |
+|---|---|---|
+| GET | `/api/locations?q=&district=&type=` | Public read of active locations |
+| POST | `/api/admin/locations` | PLATFORM_ADMIN |
+| PATCH | `/api/admin/locations/:locationId` | PLATFORM_ADMIN |
+| POST | `/api/admin/locations/:locationId/deactivate` | PLATFORM_ADMIN |
+
+### Buses
+
+| Method | Endpoint | Access |
+|---|---|---|
+| GET | `/api/operators/:operatorId/buses` | All active operator members |
+| POST | `/api/operators/:operatorId/buses` | Owner, Manager |
+| GET | `/api/operators/:operatorId/buses/:busId` | All active operator members |
+| PATCH | `/api/operators/:operatorId/buses/:busId` | Owner, Manager |
+| POST | `/api/operators/:operatorId/buses/:busId/deactivate` | Owner, Manager |
+
+### Routes
+
+| Method | Endpoint | Access |
+|---|---|---|
+| GET | `/api/operators/:operatorId/routes` | All active operator members |
+| POST | `/api/operators/:operatorId/routes` | Owner, Manager |
+| GET | `/api/operators/:operatorId/routes/:routeId` | All active operator members |
+| PATCH | `/api/operators/:operatorId/routes/:routeId` | Owner, Manager |
+| POST | `/api/operators/:operatorId/routes/:routeId/deactivate` | Owner, Manager |
+
+### Schedule templates and trips
+
+| Method | Endpoint | Access |
+|---|---|---|
+| GET/POST | `/api/operators/:operatorId/schedule-templates` | Read: all; create: Owner/Manager |
+| GET/PATCH | `/api/operators/:operatorId/schedule-templates/:templateId` | Read: all; update: Owner/Manager |
+| POST | `/api/operators/:operatorId/schedule-templates/:templateId/pause` | Owner, Manager |
+| POST | `/api/operators/:operatorId/schedule-templates/:templateId/generate` | Owner, Manager |
+| GET/POST | `/api/operators/:operatorId/trips` | Read: all; create: Owner/Manager |
+| GET/PATCH | `/api/operators/:operatorId/trips/:tripId` | Read: all; update: Owner/Manager |
+| POST | `/api/operators/:operatorId/trips/:tripId/cancel` | Owner, Manager |
+
+Trip list filters will include service date range, status, route, bus and origin/destination where appropriate. Generation accepts a date range and returns created/skipped results per service date. Repeated generation for the same template/date must not create duplicates.
+
+All write schemas will be strict Zod objects. Server-managed fields such as `operatorId`, IDs, snapshots, status transitions and audit timestamps are not accepted from clients unless an endpoint explicitly owns that transition.
+
+## 7. MongoDB indexes
+
+The live definitions are in `src/config/indexes.ts` and are created during the existing startup index initialization.
+
+| Collection | Index | Purpose |
+|---|---|---|
+| locations | `uniq_location_slug` | Unique shared location key |
+| locations | `location_status_type_name` | Active location catalogue filtering |
+| locations | `location_coordinates_2dsphere` | Optional geographic lookup |
+| buses | `uniq_bus_operator_registration` | Registration unique per operator |
+| buses | `bus_operator_status_createdAt` | Operator fleet listing |
+| routes | `route_operator_od_status` | Origin/destination lookup |
+| routes | `route_operator_status_createdAt` | Operator route listing |
+| routes | `route_operator_stop_status` | Routes containing a stop |
+| schedule_templates | `template_operator_status_time` | Operator timetable listing |
+| schedule_templates | `template_operator_route_status` | Templates for a route |
+| trips | `uniq_template_trip_service_date` | Idempotent template generation |
+| trips | `trip_operator_date_status_departure` | Operator trip/date listing |
+| trips | `trip_bus_conflict_lookup` | Same-bus overlap checks |
+| trips | `trip_operator_od_date_status_departure` | Operator origin/destination/date search |
+| trips | `trip_od_date_status_departure` | Cross-operator passenger search in Phase 6 |
+| trips | `trip_operator_route_date` | Route schedule lookup |
+
+## 8. Stage boundary
+
+Stage 5.1 establishes the domain types, collection names, indexes, permission matrix, API contract and design notes. It does not yet implement resource CRUD controllers/services, location administration, Zod resource schemas, trip generation or conflict validation. Those are implemented and tested in the next stages.
