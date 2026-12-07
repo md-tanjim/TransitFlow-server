@@ -466,14 +466,14 @@ test("paused templates cannot generate; resuming permits idempotent generation a
   const paused = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/schedule-templates/" + id + "/pause");
   assert.equal(paused.status, 200);
   const blocked = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/schedule-templates/" + id + "/generate", {
-    startDate: "2027-01-04", endDate: "2027-01-04",
+    startDate: "2027-01-25", endDate: "2027-01-25",
   });
   assert.equal(blocked.status, 409);
 
   const resumed = await http(owner!.client, "PATCH", "/api/operators/" + ownerOperatorId + "/schedule-templates/" + id, { status: "ACTIVE" });
   assert.equal(resumed.status, 200);
   const generated = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/schedule-templates/" + id + "/generate", {
-    startDate: "2027-01-04", endDate: "2027-01-04",
+    startDate: "2027-01-25", endDate: "2027-01-25",
   });
   assert.equal(generated.status, 200);
   assert.equal(generated.json.data.summary.created, 1);
@@ -571,4 +571,132 @@ test("trip completion and cancellation are one-way lifecycle transitions", { ski
 
   const completeCancelled = await http(owner!.client, "PATCH", "/api/operators/" + ownerOperatorId + "/trips/" + another.json.data.id, { status: "COMPLETED" });
   assert.equal(completeCancelled.status, 409);
+});
+
+
+test("same-bus trips reject overlap and gaps shorter than the configured turnaround", { skip: !RUN }, async () => {
+  const first = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-16",
+    departureAt: "2027-01-16T08:00:00+06:00",
+  });
+  assert.equal(first.status, 201, first.text);
+
+  const overlapping = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-16",
+    departureAt: "2027-01-16T12:59:00+06:00",
+  });
+  assert.equal(overlapping.status, 409);
+
+  const insufficientTurnaround = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-16",
+    departureAt: "2027-01-16T13:59:00+06:00",
+  });
+  assert.equal(insufficientTurnaround.status, 409);
+
+  // The exact configured minimum gap is allowed (arrival at 13:00, next start 14:00).
+  const boundary = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-16",
+    departureAt: "2027-01-16T14:00:00+06:00",
+  });
+  assert.equal(boundary.status, 201, boundary.text);
+});
+
+test("same departure time is allowed on a different bus; cancelled trips release their slot", { skip: !RUN }, async () => {
+  const secondBus = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/buses", busPayload("TF-" + stamp + "-SECOND"));
+  assert.equal(secondBus.status, 201, secondBus.text);
+
+  const otherVehicle = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: secondBus.json.data.id,
+    serviceDate: "2027-01-16",
+    departureAt: "2027-01-16T08:00:00+06:00",
+  });
+  assert.equal(otherVehicle.status, 201, otherVehicle.text);
+
+  const cancelledTrip = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-17",
+    departureAt: "2027-01-17T08:00:00+06:00",
+  });
+  assert.equal(cancelledTrip.status, 201, cancelledTrip.text);
+
+  const cancelled = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips/" + cancelledTrip.json.data.id + "/cancel", {
+    reason: "Vehicle taken out of service",
+  });
+  assert.equal(cancelled.status, 200);
+
+  const replacement = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-17",
+    departureAt: "2027-01-17T08:00:00+06:00",
+  });
+  assert.equal(replacement.status, 201, replacement.text);
+});
+
+test("completed trips continue to block reuse of the same bus and time", { skip: !RUN }, async () => {
+  const conflict = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-12",
+    departureAt: "2027-01-12T01:15:00+06:00",
+  });
+  assert.equal(conflict.status, 409);
+});
+
+test("concurrent same-bus trip requests serialize; only one overlapping assignment succeeds", { skip: !RUN }, async () => {
+  const request = () => http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-18",
+    departureAt: "2027-01-18T08:00:00+06:00",
+  });
+
+  const results = await Promise.all([request(), request()]);
+  assert.deepEqual(results.map((result) => result.status).sort(), [201, 409]);
+  assert.equal(await db!.collection("trips").countDocuments({
+    operatorId: new ObjectId!(ownerOperatorId),
+    busId: new ObjectId!(ownerBusId),
+    serviceDate: "2027-01-18",
+    status: "SCHEDULED",
+  }), 1);
+});
+
+test("template generation reports bus conflicts per service date without creating a conflicting trip", { skip: !RUN }, async () => {
+  const manual = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/trips", {
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    serviceDate: "2027-01-19",
+    departureAt: "2027-01-19T22:30:00+06:00",
+  });
+  assert.equal(manual.status, 201, manual.text);
+
+  const template = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/schedule-templates", {
+    name: "Conflict generation template",
+    routeId: ownerRouteId,
+    busId: ownerBusId,
+    weekdays: [2],
+    departureTime: "22:30",
+    effectiveFrom: "2027-01-19",
+    effectiveUntil: "2027-01-19",
+  });
+  assert.equal(template.status, 201, template.text);
+
+  const generated = await http(owner!.client, "POST", "/api/operators/" + ownerOperatorId + "/schedule-templates/" + template.json.data.id + "/generate", {
+    startDate: "2027-01-19",
+    endDate: "2027-01-19",
+  });
+  assert.equal(generated.status, 200, generated.text);
+  assert.equal(generated.json.data.summary.created, 0);
+  assert.equal(generated.json.data.summary.skipped, 1);
+  assert.deepEqual(generated.json.data.skipped, [{ serviceDate: "2027-01-19", reason: "BUS_CONFLICT" }]);
 });

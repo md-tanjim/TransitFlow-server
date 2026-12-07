@@ -1,6 +1,6 @@
 # TransitFlow Phase 5.1 — Domain Design
 
-> Status: agreed domain design and backend foundations; Stages 5.2–5.4 API implementation status is recorded below. No frontend UI is implied.
+> Status: agreed domain design and backend foundations; Stages 5.2–5.5 API implementation status is recorded below. No frontend UI is implied.
 > Decision date: 2026-12-06.
 
 ## 1. Confirmed design choices
@@ -74,8 +74,8 @@ Trip statuses: `SCHEDULED`, `CANCELLED`, `COMPLETED`. Booking availability state
 - A bus and route referenced by a trip must belong to the same operator as that trip.
 - A trip is an immutable snapshot of the route/bus configuration at creation, apart from its operational lifecycle fields.
 - A template update affects future generation only. It does not rewrite already-generated trips.
-- The same bus must not be assigned to overlapping, non-cancelled trips. The existing index supports candidate lookup but cannot enforce interval overlap by itself. The service-layer overlap check is intentionally deferred to Stage 5.5; Stage 5.4 trip creation/generation does not yet reject same-bus overlaps.
-- The exact turnaround/buffer time between back-to-back trips is intentionally not hardcoded in Stage 5.4. Phase 5.5 must define/configure that business rule before conflict validation is finalized.
+- The same bus must not be assigned to overlapping, non-cancelled trips. The existing index supports candidate lookup but cannot enforce interval overlap by itself; the service layer performs the interval check transactionally.
+- The minimum idle buffer is configured by `TRIP_TURNAROUND_MINUTES` (integer 0–1440, default 60). A value of 0 disables the additional buffer but never disables overlap prevention. SCHEDULED and COMPLETED trips block an assignment; CANCELLED trips do not. The exact configured gap is allowed.
 - Every company query must include the verified operator ID. Referenced buses, routes and templates must be fetched with that same operator ID to prevent cross-company references.
 
 ## 5. Permission matrix
@@ -185,7 +185,7 @@ Dated-trip implementation:
 - GET listing filters: `page`, `limit`, `status`, `fromDate`, `toDate`, `routeId`, `busId`, `originLocationId` and `destinationLocationId`.
 - PATCH currently permits only SCHEDULED -> COMPLETED. POST `/:tripId/cancel` accepts a reason and permits SCHEDULED -> CANCELLED. These lifecycle transitions are one-way.
 
-All write schemas are strict Zod objects. Server-managed fields such as `operatorId`, IDs, snapshots, status transitions and audit timestamps are not accepted from clients unless an endpoint explicitly owns that transition. Same-bus overlap and turnaround checks remain Stage 5.5 work.
+All write schemas are strict Zod objects. Server-managed fields such as `operatorId`, IDs, snapshots, status transitions and audit timestamps are not accepted from clients unless an endpoint explicitly owns that transition. Trip creation and template generation share the Stage 5.5 transaction-backed conflict guard. A manual trip conflict returns 409; template generation reports a per-date `BUS_CONFLICT` skip.
 
 ## 7. MongoDB indexes
 
@@ -230,11 +230,25 @@ Files: `src/validations/location.validation.ts`, `src/services/location.service.
 Tests: `test/location.validation.test.ts`, `test/operator-route.validation.test.ts`, `test/locations-routes.integration.test.ts`.
 
 ### Stage 5.4 — Schedule templates and dated trips
-Complete. Implemented operator-scoped recurring schedule-template list/create/detail/update/pause/resume/archive and explicit date-range generation, along with manual dated-trip creation, list/detail, completion and cancellation. Generation is idempotent per template/service date and uses `Asia/Dhaka`; trips store UTC instants and immutable bus/route/stop snapshots. Same-bus overlap and turnaround validation remain intentionally deferred.
+Complete. Implemented operator-scoped recurring schedule-template list/create/detail/update/pause/resume/archive and explicit date-range generation, along with manual dated-trip creation, list/detail, completion and cancellation. Generation is idempotent per template/service date and uses `Asia/Dhaka`; trips store UTC instants and immutable bus/route/stop snapshots.
 
 Files: `src/validations/operator-schedule.validation.ts`, `src/services/operator-schedule.service.ts`, `src/controllers/operator-schedule.controller.ts`, `src/routes/operator-schedule.routes.ts`; `src/validations/operator-trip.validation.ts`, `src/services/operator-trip.service.ts`, `src/controllers/operator-trip.controller.ts`, `src/routes/operator-trip.routes.ts`, and shared `src/utils/trip-snapshot.ts`. Both routers are mounted from `src/app.ts`.
 
 Tests: `test/operator-schedule.validation.test.ts`, `test/operator-trip.validation.test.ts` and `test/schedule-trips.integration.test.ts`.
 
-### Remaining stage
-- Stage 5.5: same-bus conflict validation, turnaround policy, authorization review and final integration hardening.
+### Stage 5.5 — Trip conflict validation and hardening
+Complete. Manual trip creation and recurring-template generation use a shared MongoDB transaction that revalidates the ACTIVE bus, route and route locations before building snapshots and inserting a trip.
+
+- Same-bus conflict detection is operator-scoped and compares UTC departure/arrival intervals. It rejects interval overlap and gaps below the configured turnaround. An exact minimum gap is allowed.
+- `TRIP_TURNAROUND_MINUTES` is a validated backend setting: integer 0–1440, default 60. A value of 0 disables only the additional buffer; overlap prevention remains active. The value is system-wide, not per operator.
+- `SCHEDULED` and `COMPLETED` trips block bus reuse; `CANCELLED` trips release the assignment.
+- The transaction increments internal assignment revisions on the bus, route and referenced locations. This serializes competing assignments and coordinates with concurrent resource edits/deactivation. Generated trips also lock the template revision and verify the observed `updatedAt`, preventing stale template settings from being used.
+- Manual trip conflicts return HTTP 409. Template generation records `BUS_CONFLICT` for that date and continues with other eligible dates.
+- The existing `trip_bus_conflict_lookup` index is reused; no new index or migration/backfill was needed.
+
+Files updated: `src/config/env.ts`, `src/utils/trip-snapshot.ts`, internal revision fields in `src/types/bus.ts`, `route.ts`, `location.ts` and `schedule-template.ts`, related create services, trip/schedule services and controllers. `.env.example` documents the new environment setting.
+
+Tests: `test/env.test.ts` covers turnaround configuration. The expanded `test/schedule-trips.integration.test.ts` covers overlap, exact turnaround boundary, cancelled/completed states, different buses, concurrent assignments and generated conflict reporting.
+
+### Phase 5 — Complete
+Stages 5.1–5.5 are complete. Next is Phase 6 — Passenger Search & Ticket Booking.

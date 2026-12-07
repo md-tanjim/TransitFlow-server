@@ -23,6 +23,8 @@ export interface RouteDocument {
   distanceKm?: number;
   estimatedDurationMinutes: number;
   status: RouteStatus;
+  /** Internal write-guard revision used to serialize trip assignments. */
+  tripAssignmentVersion?: number;
   createdBy: string;
   createdAt: Date;
   updatedAt: Date;

@@ -15,9 +15,12 @@ import type {
   UpdateScheduleTemplateInput,
 } from "../validations/operator-schedule.validation.js";
 import {
-  buildTripDocument,
+  createTripWithConflictCheck,
   dhakaLocalDateTimeToInstant,
   loadTripSnapshotSource,
+  TripAlreadyGeneratedError,
+  TripBusScheduleConflictError,
+  TripTemplateInactiveError,
 } from "../utils/trip-snapshot.js";
 
 export class ScheduleTemplateNotFoundError extends Error {
@@ -63,7 +66,7 @@ export interface GenerateTemplateTripsResult {
   startDate: string;
   endDate: string;
   created: Array<{ serviceDate: string; tripId: string }>;
-  skipped: Array<{ serviceDate: string; reason: "WEEKDAY_NOT_SCHEDULED" | "OUTSIDE_EFFECTIVE_PERIOD" | "ALREADY_EXISTS" }>;
+  skipped: Array<{ serviceDate: string; reason: "WEEKDAY_NOT_SCHEDULED" | "OUTSIDE_EFFECTIVE_PERIOD" | "ALREADY_EXISTS" | "BUS_CONFLICT" }>;
   summary: { requestedDates: number; created: number; skipped: number };
 }
 
@@ -121,6 +124,7 @@ export async function createScheduleTemplate(
     timezone: "Asia/Dhaka",
     effectiveFrom: input.effectiveFrom,
     status: "ACTIVE",
+    generationRevision: 0,
     createdBy: actorUserId,
     createdAt: now,
     updatedAt: now,
@@ -289,32 +293,35 @@ export async function generateTripsFromScheduleTemplate(
   }
 
   if (eligibleDates.length > 0) {
-    let source;
-    try {
-      source = await loadTripSnapshotSource(operatorId, template.routeId.toHexString(), template.busId.toHexString());
-    } catch (error) {
-      if (error instanceof Error && error.name === "TripReferenceUnavailableError") {
-        throw new ScheduleTemplateReferenceError(error.message);
-      }
-      throw error;
-    }
-
-    const trips = database.collection<TripDocument>(TRIPS_COLLECTION);
     for (const serviceDate of eligibleDates) {
       const departureAt = dhakaLocalDateTimeToInstant(serviceDate, template.departureTime);
-      const document = buildTripDocument(source, {
-        operatorId,
-        actorUserId,
-        serviceDate,
-        departureAt,
-        scheduleTemplateId: template._id,
-      });
       try {
-        await trips.insertOne(document);
+        const document = await createTripWithConflictCheck({
+          operatorId,
+          actorUserId,
+          routeId: template.routeId.toHexString(),
+          busId: template.busId.toHexString(),
+          serviceDate,
+          departureAt,
+          scheduleTemplateId: template._id,
+          scheduleTemplateUpdatedAt: template.updatedAt,
+        });
         created.push({ serviceDate, tripId: document._id.toHexString() });
       } catch (error) {
+        if (error instanceof TripAlreadyGeneratedError) {
+          skipped.push({ serviceDate, reason: "ALREADY_EXISTS" });
+          continue;
+        }
+        if (error instanceof TripBusScheduleConflictError) {
+          skipped.push({ serviceDate, reason: "BUS_CONFLICT" });
+          continue;
+        }
+        if (error instanceof TripTemplateInactiveError) {
+          throw new ScheduleTemplateConflictError(error.message);
+        }
         if (!isDuplicateKey(error)) throw error;
-        const existing = await trips.findOne({ scheduleTemplateId: template._id, serviceDate });
+        const existing = await database.collection<TripDocument>(TRIPS_COLLECTION)
+          .findOne({ scheduleTemplateId: template._id, serviceDate });
         if (!existing) throw error;
         skipped.push({ serviceDate, reason: "ALREADY_EXISTS" });
       }

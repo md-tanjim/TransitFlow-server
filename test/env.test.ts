@@ -22,6 +22,7 @@ test("valid configuration parses", () => {
   assert.equal(env.DB_NAME, "transitflow");
   assert.equal(env.FRONTEND_URL, "http://localhost:3000");
   assert.equal(env.BETTER_AUTH_URL, "http://localhost:5000");
+  assert.equal(env.TRIP_TURNAROUND_MINUTES, 60);
 });
 
 test("PORT defaults to 5000 when not supplied", () => {
@@ -33,6 +34,19 @@ test("PORT defaults to 5000 when not supplied", () => {
 test("PORT must be a valid TCP port", () => {
   for (const port of ["0", "65536", "abc", "-1"]) {
     assert.throws(() => parseEnv({ ...valid, PORT: port }), /PORT/, `port ${port} should fail`);
+  }
+});
+
+test("trip turnaround is configurable and defaults to 60 minutes", () => {
+  assert.equal(parseEnv(valid).TRIP_TURNAROUND_MINUTES, 60);
+  assert.equal(parseEnv({ ...valid, TRIP_TURNAROUND_MINUTES: "0" }).TRIP_TURNAROUND_MINUTES, 0);
+  assert.equal(parseEnv({ ...valid, TRIP_TURNAROUND_MINUTES: "45" }).TRIP_TURNAROUND_MINUTES, 45);
+  assert.equal(parseEnv({ ...valid, TRIP_TURNAROUND_MINUTES: "1440" }).TRIP_TURNAROUND_MINUTES, 1440);
+});
+
+test("trip turnaround rejects negative, fractional and excessive values", () => {
+  for (const value of ["-1", "1.5", "1441", "invalid"]) {
+    assert.throws(() => parseEnv({ ...valid, TRIP_TURNAROUND_MINUTES: value }), /TRIP_TURNAROUND_MINUTES/);
   }
 });
 

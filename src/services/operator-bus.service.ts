@@ -113,6 +113,7 @@ export async function createOperatorBus(
     amenities: input.amenities,
     seatLayout: seatLayoutFromInput(input.seatLayout, 1),
     status: "ACTIVE",
+    tripAssignmentVersion: 0,
     createdBy: actorUserId,
     createdAt: now,
     updatedAt: now,

@@ -20,6 +20,8 @@ export interface ScheduleTemplateDocument {
   effectiveFrom: string;
   effectiveUntil?: string;
   status: ScheduleTemplateStatus;
+  /** Internal write-guard revision used to serialize generation against pause/archive. */
+  generationRevision?: number;
   createdBy: string;
   createdAt: Date;
   updatedAt: Date;

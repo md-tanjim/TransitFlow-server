@@ -116,6 +116,7 @@ export async function createLocation(input: CreateLocationInput): Promise<Serial
     district: input.district,
     division: input.division,
     status: "ACTIVE",
+    tripAssignmentVersion: 0,
     createdAt: now,
     updatedAt: now,
   };
@@ -176,7 +177,7 @@ export async function updateLocation(locationId: string, input: UpdateLocationIn
   }
 
   const updateFields = Object.fromEntries(
-    Object.entries(nextDocument).filter(([key]) => key !== "_id" && key !== "createdAt"),
+    Object.entries(nextDocument).filter(([key]) => key !== "_id" && key !== "createdAt" && key !== "tripAssignmentVersion"),
   );
   try {
     const result = await collection.updateOne(

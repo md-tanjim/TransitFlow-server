@@ -10,9 +10,9 @@ import type {
   UpdateOperatorTripInput,
 } from "../validations/operator-trip.validation.js";
 import {
-  buildTripDocument,
-  loadTripSnapshotSource,
+  createTripWithConflictCheck,
   serializeTrip,
+  TripBusScheduleConflictError,
   TripReferenceUnavailableError,
   TripServiceDateMismatchError,
   type SerializedOperatorTrip,
@@ -38,14 +38,14 @@ export async function createOperatorTrip(
   actorUserId: string,
   input: CreateOperatorTripInput,
 ): Promise<SerializedOperatorTrip> {
-  const source = await loadTripSnapshotSource(operatorId, input.routeId, input.busId);
-  const document = buildTripDocument(source, {
+  const document = await createTripWithConflictCheck({
     operatorId,
     actorUserId,
+    routeId: input.routeId,
+    busId: input.busId,
     serviceDate: input.serviceDate,
     departureAt: new Date(input.departureAt),
   });
-  await getDatabase().collection<TripDocument>(TRIPS_COLLECTION).insertOne(document);
   return serializeTrip(document);
 }
 
@@ -135,4 +135,4 @@ export async function cancelOperatorTrip(
   return serializeTrip({ ...current, status: "CANCELLED", cancellationReason: input.reason, updatedAt: now });
 }
 
-export { TripReferenceUnavailableError, TripServiceDateMismatchError };
+export { TripBusScheduleConflictError, TripReferenceUnavailableError, TripServiceDateMismatchError };

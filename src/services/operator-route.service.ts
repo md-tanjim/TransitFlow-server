@@ -164,6 +164,7 @@ export async function createOperatorRoute(
     stops,
     estimatedDurationMinutes: input.estimatedDurationMinutes,
     status: "ACTIVE",
+    tripAssignmentVersion: 0,
     createdBy: actorUserId,
     createdAt: now,
     updatedAt: now,

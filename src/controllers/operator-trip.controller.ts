@@ -7,6 +7,7 @@ import {
   listOperatorTrips as listOperatorTripsService,
   OperatorTripNotFoundError,
   OperatorTripStatusConflictError,
+  TripBusScheduleConflictError,
   TripReferenceUnavailableError,
   TripServiceDateMismatchError,
   updateOperatorTrip as updateOperatorTripService,
@@ -24,7 +25,7 @@ function handleTripError(error: unknown, res: Response, next: NextFunction): voi
     res.status(404).json({ success: false, message: error.message });
     return;
   }
-  if (error instanceof OperatorTripStatusConflictError) {
+  if (error instanceof OperatorTripStatusConflictError || error instanceof TripBusScheduleConflictError) {
     res.status(409).json({ success: false, message: error.message });
     return;
   }

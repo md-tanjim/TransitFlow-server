@@ -27,6 +27,8 @@ export interface LocationDocument {
   address?: string;
   coordinates?: LocationPoint;
   status: LocationStatus;
+  /** Internal write-guard revision used while creating trips from routes. */
+  tripAssignmentVersion?: number;
   createdAt: Date;
   updatedAt: Date;
 }

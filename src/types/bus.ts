@@ -47,6 +47,8 @@ export interface BusDocument {
   amenities: string[];
   seatLayout: SeatLayout;
   status: BusStatus;
+  /** Internal write-guard revision used to serialize trip assignments. */
+  tripAssignmentVersion?: number;
   notes?: string;
   createdBy: string;
   createdAt: Date;
