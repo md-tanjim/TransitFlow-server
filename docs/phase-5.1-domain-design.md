@@ -1,6 +1,6 @@
 # TransitFlow Phase 5.1 — Domain Design
 
-> Status: agreed domain design and backend foundations; Stages 5.2 and 5.3 API implementation status is recorded below. No frontend UI is implied.
+> Status: agreed domain design and backend foundations; Stages 5.2–5.4 API implementation status is recorded below. No frontend UI is implied.
 > Decision date: 2026-12-06.
 
 ## 1. Confirmed design choices
@@ -74,8 +74,8 @@ Trip statuses: `SCHEDULED`, `CANCELLED`, `COMPLETED`. Booking availability state
 - A bus and route referenced by a trip must belong to the same operator as that trip.
 - A trip is an immutable snapshot of the route/bus configuration at creation, apart from its operational lifecycle fields.
 - A template update affects future generation only. It does not rewrite already-generated trips.
-- The same bus must not be assigned to overlapping, non-cancelled trips. The service layer must check this before insert/update; the index supports the lookup but cannot enforce interval overlap by itself.
-- The exact turnaround/buffer time between back-to-back trips is intentionally not hardcoded in this stage. Phase 5.5 must define/configure that business rule before conflict validation is finalized.
+- The same bus must not be assigned to overlapping, non-cancelled trips. The existing index supports candidate lookup but cannot enforce interval overlap by itself. The service-layer overlap check is intentionally deferred to Stage 5.5; Stage 5.4 trip creation/generation does not yet reject same-bus overlaps.
+- The exact turnaround/buffer time between back-to-back trips is intentionally not hardcoded in Stage 5.4. Phase 5.5 must define/configure that business rule before conflict validation is finalized.
 - Every company query must include the verified operator ID. Referenced buses, routes and templates must be fetched with that same operator ID to prevent cross-company references.
 
 ## 5. Permission matrix
@@ -99,9 +99,9 @@ PLATFORM_ADMIN manages the global location catalogue. This is separate from oper
 
 The backend permission matrix is defined in `src/types/operator-permission.ts`, checked by `src/utils/operator-permissions.ts`, and exposed as middleware by `src/middlewares/operator-permission.middleware.ts`.
 
-## 6. Planned API contract
+## 6. API contract and implementation
 
-The bus endpoints are implemented in Stage 5.2. The location catalogue and operator route endpoints are implemented in Stage 5.3. Schedule-template and trip endpoints remain planned for Stage 5.4.
+The bus endpoints are implemented in Stage 5.2. The location catalogue and operator route endpoints are implemented in Stage 5.3. Schedule-template and dated-trip endpoints are implemented in Stage 5.4.
 
 ### Shared locations
 
@@ -170,9 +170,22 @@ Route API implementation details:
 | GET/PATCH | `/api/operators/:operatorId/trips/:tripId` | Read: all; update: Owner/Manager |
 | POST | `/api/operators/:operatorId/trips/:tripId/cancel` | Owner, Manager |
 
-Trip list filters will include service date range, status, route, bus and origin/destination where appropriate. Generation accepts a date range and returns created/skipped results per service date. Repeated generation for the same template/date must not create duplicates.
+Schedule-template implementation:
+- Create accepts `name`, `routeId`, `busId`, ISO weekdays (Monday=1 through Sunday=7), local `departureTime` in HH:mm, `effectiveFrom` and optional `effectiveUntil`. The API assigns `timezone: "Asia/Dhaka"`, ACTIVE status, operator ID and creator metadata.
+- A template can reference only an ACTIVE bus and ACTIVE route belonging to the operator in the URL. The route's locations must also be ACTIVE.
+- GET listing filters: `page`, `limit`, `status`, `routeId`, `busId` and `q`.
+- PATCH updates template details and may clear `effectiveUntil` with null. PAUSED templates resume with PATCH `status: "ACTIVE"`; ARCHIVED templates can be archived using PATCH `status: "ARCHIVED"` and cannot be reopened. POST `/:templateId/pause` performs ACTIVE -> PAUSED.
+- Generation accepts inclusive `startDate` and `endDate`, with a maximum request range of 90 calendar dates. Only ACTIVE templates generate. Dates outside the effective period or on non-selected weekdays are skipped. Existing template/date pairs are skipped as `ALREADY_EXISTS`; the existing unique index enforces idempotency.
 
-All write schemas will be strict Zod objects. Server-managed fields such as `operatorId`, IDs, snapshots, status transitions and audit timestamps are not accepted from clients unless an endpoint explicitly owns that transition.
+Dated-trip implementation:
+- Manual create accepts `routeId`, `busId`, Bangladesh-local `serviceDate` (YYYY-MM-DD) and `departureAt` as ISO 8601 date-time with an explicit timezone offset. The supplied service date must match the Bangladesh-local date represented by the departure instant.
+- Manual and generated trips require an ACTIVE bus, ACTIVE route and ACTIVE route locations in the same operator.
+- Trip timestamps are stored as UTC MongoDB Dates. Template departure time and date generation are interpreted in `Asia/Dhaka`.
+- Each trip snapshots route name, bus registration, seat layout and ordered stop location names/times. Later source-record edits do not rewrite an existing trip.
+- GET listing filters: `page`, `limit`, `status`, `fromDate`, `toDate`, `routeId`, `busId`, `originLocationId` and `destinationLocationId`.
+- PATCH currently permits only SCHEDULED -> COMPLETED. POST `/:tripId/cancel` accepts a reason and permits SCHEDULED -> CANCELLED. These lifecycle transitions are one-way.
+
+All write schemas are strict Zod objects. Server-managed fields such as `operatorId`, IDs, snapshots, status transitions and audit timestamps are not accepted from clients unless an endpoint explicitly owns that transition. Same-bus overlap and turnaround checks remain Stage 5.5 work.
 
 ## 7. MongoDB indexes
 
@@ -216,6 +229,12 @@ Files: `src/validations/location.validation.ts`, `src/services/location.service.
 
 Tests: `test/location.validation.test.ts`, `test/operator-route.validation.test.ts`, `test/locations-routes.integration.test.ts`.
 
-### Remaining stages
-- Stage 5.4: recurring schedule templates and concrete dated trip APIs/generation.
-- Stage 5.5: same-bus conflict validation, turnaround policy, authorization review and integration tests.
+### Stage 5.4 — Schedule templates and dated trips
+Complete. Implemented operator-scoped recurring schedule-template list/create/detail/update/pause/resume/archive and explicit date-range generation, along with manual dated-trip creation, list/detail, completion and cancellation. Generation is idempotent per template/service date and uses `Asia/Dhaka`; trips store UTC instants and immutable bus/route/stop snapshots. Same-bus overlap and turnaround validation remain intentionally deferred.
+
+Files: `src/validations/operator-schedule.validation.ts`, `src/services/operator-schedule.service.ts`, `src/controllers/operator-schedule.controller.ts`, `src/routes/operator-schedule.routes.ts`; `src/validations/operator-trip.validation.ts`, `src/services/operator-trip.service.ts`, `src/controllers/operator-trip.controller.ts`, `src/routes/operator-trip.routes.ts`, and shared `src/utils/trip-snapshot.ts`. Both routers are mounted from `src/app.ts`.
+
+Tests: `test/operator-schedule.validation.test.ts`, `test/operator-trip.validation.test.ts` and `test/schedule-trips.integration.test.ts`.
+
+### Remaining stage
+- Stage 5.5: same-bus conflict validation, turnaround policy, authorization review and final integration hardening.

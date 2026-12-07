@@ -13,6 +13,8 @@ import { createOperatorBusRouter } from "./routes/operator-bus.routes.js";
 import { createOperatorStaffRouter } from "./routes/operator-staff.routes.js";
 import { createLocationRouter } from "./routes/location.routes.js";
 import { createOperatorRouteRouter } from "./routes/operator-route.routes.js";
+import { createOperatorScheduleRouter } from "./routes/operator-schedule.routes.js";
+import { createOperatorTripRouter } from "./routes/operator-trip.routes.js";
 
 export function createApp(auth: Auth) {
   const app = express();
@@ -56,6 +58,10 @@ export function createApp(auth: Auth) {
   app.use("/api/operators/:operatorId/buses", createOperatorBusRouter(auth));
 
   app.use("/api/operators/:operatorId/routes", createOperatorRouteRouter(auth));
+
+  app.use("/api/operators/:operatorId/schedule-templates", createOperatorScheduleRouter(auth));
+
+  app.use("/api/operators/:operatorId/trips", createOperatorTripRouter(auth));
 
   app.use("/api", createLocationRouter(auth));
 
